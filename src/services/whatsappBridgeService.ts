@@ -56,6 +56,8 @@ export interface WhatsAppBridgeStatus {
   qrUpdatedAt: number | null;
   phoneNumber: string;
   pushName: string;
+  hasSavedSession?: boolean;
+  sessionSavedInCloud?: boolean;
   autoAskCard: boolean;
   autoCaptureCard: boolean;
   autoSaveTextLeads: boolean;

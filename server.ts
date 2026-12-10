@@ -8,7 +8,7 @@ import {
   acknowledgeCapturedLeads,
   connectWhatsApp,
   disconnectWhatsApp,
-  getWhatsAppStatus,
+  getWhatsAppStatusWithAutoRestore,
   sendDirectWhatsAppMessage,
   startWhatsAppHistoryCardScan,
   stopWhatsAppBulkScan,
@@ -19,7 +19,7 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT) || 3000;
+const PORT = 3000;
 const MODEL_NAME = 'gemini-4-hydrogen';
 
 interface FirebaseAppletConfig {
@@ -58,6 +58,7 @@ function getAiClient(): GoogleGenAI {
 interface AuthedRequest extends Request {
   userId?: string;
   userEmail?: string;
+  idToken?: string;
 }
 
 async function verifyFirebaseToken(
@@ -106,6 +107,7 @@ async function verifyFirebaseToken(
 
     req.userId = user.localId;
     req.userEmail = user.email;
+    req.idToken = idToken;
     next();
   } catch (err) {
     console.error('Token verification error:', err);
@@ -301,16 +303,31 @@ If a field is not printed on the card, return an empty string "". Never hallucin
   // =========================================================================
   // WhatsApp Web QR Scan & Live Auto-Reply / Auto-Capture Bridge Endpoints
   // =========================================================================
-  app.get('/api/whatsapp/status', verifyFirebaseToken, (req: AuthedRequest, res: Response) => {
-    const userId = req.userId!;
-    res.json(getWhatsAppStatus(userId));
+  app.get('/api/whatsapp/status', verifyFirebaseToken, async (req: AuthedRequest, res: Response) => {
+    try {
+      const userId = req.userId!;
+      const status = await getWhatsAppStatusWithAutoRestore(
+        userId,
+        req.idToken,
+        extractVisitingCardWithGemini,
+      );
+      res.json(status);
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
   });
 
   app.post('/api/whatsapp/connect', verifyFirebaseToken, async (req: AuthedRequest, res: Response) => {
     try {
       const userId = req.userId!;
       const { fresh } = (req.body ?? {}) as { fresh?: boolean };
-      const status = await connectWhatsApp(userId, extractVisitingCardWithGemini, Boolean(fresh));
+      const status = await connectWhatsApp(
+        userId,
+        extractVisitingCardWithGemini,
+        Boolean(fresh),
+        req.idToken,
+      );
       res.json(status);
     } catch (err) {
       const formatted = formatApiError(err);
@@ -321,7 +338,7 @@ If a field is not printed on the card, return an empty string "". Never hallucin
   app.post('/api/whatsapp/disconnect', verifyFirebaseToken, async (req: AuthedRequest, res: Response) => {
     try {
       const userId = req.userId!;
-      const status = await disconnectWhatsApp(userId);
+      const status = await disconnectWhatsApp(userId, req.idToken);
       res.json(status);
     } catch (err) {
       const formatted = formatApiError(err);
@@ -337,7 +354,7 @@ If a field is not printed on the card, return an empty string "". Never hallucin
       autoSaveTextLeads?: boolean;
       customAskCardMsg?: string;
     };
-    const status = updateWhatsAppSettings(userId, body);
+    const status = updateWhatsAppSettings(userId, body, req.idToken);
     res.json(status);
   });
 
@@ -368,6 +385,8 @@ If a field is not printed on the card, return an empty string "". Never hallucin
         phone,
         message,
         typeof recipientName === 'string' ? recipientName : undefined,
+        req.idToken,
+        extractVisitingCardWithGemini,
       );
       res.json({ ok: true, fromNumber: result.fromNumber, toPhone: result.toPhone });
     } catch (err) {
@@ -681,7 +700,11 @@ Return ONLY the ready-to-send WhatsApp message text without quotes or commentary
   // =========================================================================
   // Frontend Serving (Vite Dev Middleware or Production Static Dist)
   // =========================================================================
-  const isProd = process.env.NODE_ENV === 'production';
+  const distDir = path.resolve(__dirname, 'dist');
+  const isProd =
+    process.env.NODE_ENV === 'production' ||
+    (process.env.NODE_ENV !== 'development' && fs.existsSync(path.join(distDir, 'index.html')));
+
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -690,7 +713,6 @@ Return ONLY the ready-to-send WhatsApp message text without quotes or commentary
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
@@ -698,7 +720,7 @@ Return ONLY the ready-to-send WhatsApp message text without quotes or commentary
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`AdFlow WA CRM server listening on http://0.0.0.0:${PORT}`);
+    console.log(`AdFlow WA CRM server listening on http://0.0.0.0:${PORT} (${isProd ? 'production' : 'development'})`);
   });
 }
 

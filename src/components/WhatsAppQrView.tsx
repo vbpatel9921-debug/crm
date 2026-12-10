@@ -199,10 +199,10 @@ export function WhatsAppQrView({
           <div className="flex items-start justify-between gap-3">
             <div>
               <h2 className="font-display text-base font-semibold text-slate-900">
-                Link WhatsApp Web via QR Code
+                1-Time WhatsApp Web QR Link
               </h2>
               <p className="text-xs text-slate-500 mt-1">
-                Apne phone ke WhatsApp se QR scan karke seedha CRM se connect karein.
+                Sirf 1 baar QR scan karein — session cloud mein save rahega aur har restart/refresh par bina dobara scan kiye auto-connect hoga.
               </p>
             </div>
             <span
@@ -239,14 +239,16 @@ export function WhatsAppQrView({
                 <CheckCircle2 className="w-6 h-6 text-emerald-700 shrink-0 mt-0.5" />
                 <div className="min-w-0">
                   <p className="text-sm font-semibold text-slate-900">
-                    WhatsApp Linked &amp; Listening Live
+                    WhatsApp Linked &amp; Auto-Reconnect Active
                   </p>
                   <p className="text-xs font-mono-tabular text-slate-700 mt-0.5">
                     {waStatus?.pushName || 'Connected Device'}
                     {waStatus?.phoneNumber ? ` · ${waStatus.phoneNumber}` : ''}
                   </p>
                   <p className="text-xs text-slate-600 mt-2 leading-relaxed">
-                    Incoming WhatsApp messages ab automatically monitor ho rahe hain — visiting card missing hone par auto-reply jayega aur visiting card photo aate hi New Lead save ho jayega.
+                    {waStatus?.sessionSavedInCloud
+                      ? 'Permanent Cloud Session Saved — ab page refresh ya server restart ke baad bhi aapko 2nd baar QR scan nahi karna padega. Sirf Disconnect karne par hi naya QR lagega.'
+                      : 'Session sync ho raha hai — kuch hi seconds mein permanent cloud backup complete ho jayega taaki 2nd baar QR scan na karna pade.'}
                   </p>
                 </div>
               </div>
@@ -275,24 +277,30 @@ export function WhatsAppQrView({
                     />
                   </div>
                   <p className="text-xs text-slate-600 max-w-xs">
-                    QR code refreshes automatically every few seconds. Scan it from WhatsApp → <strong>Linked Devices</strong>.
+                    Sirf 1 baar WhatsApp → <strong>Linked Devices</strong> se scan karein. Link hote hi session permanently save ho jayega.
                   </p>
                 </>
               ) : status === 'connecting' ? (
                 <div className="py-12 space-y-3 flex flex-col items-center">
                   <Loader2 className="w-8 h-8 text-emerald-700 animate-spin" />
-                  <p className="text-xs font-medium text-slate-700">
-                    Connecting to WhatsApp servers &amp; generating QR code...
+                  <p className="text-xs font-medium text-slate-700 max-w-xs">
+                    {waStatus?.hasSavedSession
+                      ? 'Saved WhatsApp session mil gaya hai — bina QR scan kiye auto-connect ho raha hai...'
+                      : 'Connecting to WhatsApp servers & generating QR code...'}
                   </p>
                 </div>
               ) : (
                 <div className="py-10 space-y-3 flex flex-col items-center">
                   <QrCode className="w-12 h-12 text-slate-400" />
                   <p className="text-sm font-semibold text-slate-800">
-                    Ready to Link Your WhatsApp
+                    {waStatus?.hasSavedSession
+                      ? 'Saved WhatsApp Session Available'
+                      : 'Ready to Link Your WhatsApp (1-Time QR)'}
                   </p>
                   <p className="text-xs text-slate-500 max-w-xs leading-relaxed">
-                    Click the button below to generate a live WhatsApp Web QR code and scan it from your mobile phone.
+                    {waStatus?.hasSavedSession
+                      ? 'Aapka WhatsApp session pehle se saved hai. Bina dobara QR scan kiye niche button se reconnect karein.'
+                      : 'Click the button below to generate a live WhatsApp Web QR code. Ek baar scan karne ke baad dobara scan nahi karna padega.'}
                   </p>
                 </div>
               )}
@@ -306,13 +314,15 @@ export function WhatsAppQrView({
                 >
                   <QrCode className="w-3.5 h-3.5" />
                   {connecting
-                    ? 'Starting...'
-                    : qrDataUrl
-                      ? 'Reconnect Session'
-                      : 'Generate QR Code'}
+                    ? 'Connecting...'
+                    : waStatus?.hasSavedSession
+                      ? 'Reconnect Saved Session'
+                      : qrDataUrl
+                        ? 'Reconnect Session'
+                        : 'Generate QR Code'}
                 </button>
 
-                {(qrDataUrl || status === 'connecting') && (
+                {(qrDataUrl || (status === 'connecting' && !waStatus?.hasSavedSession) || waStatus?.hasSavedSession) && (
                   <button
                     type="button"
                     disabled={connecting}
@@ -320,7 +330,7 @@ export function WhatsAppQrView({
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 cursor-pointer"
                   >
                     <RefreshCw className="w-3.5 h-3.5" />
-                    Fresh QR
+                    {waStatus?.hasSavedSession ? 'Link Different Number' : 'Fresh QR'}
                   </button>
                 )}
               </div>
@@ -493,29 +503,18 @@ export function WhatsAppQrView({
               </div>
             )}
 
-            {/* Helper if already connected before Full-History sync was enabled */}
+            {/* Helper note while waiting for history or live photos */}
             {status === 'connected' && (bulkScan?.totalImagesFound ?? 0) === 0 && (
-              <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-lg flex flex-wrap items-center justify-between gap-3 text-xs">
-                <div className="text-amber-900 flex-1 min-w-[200px]">
-                  {bulkScan && bulkScan.historySyncProgress > 0 && !bulkScan.historySyncComplete ? (
-                    <span>
-                      WhatsApp chat history sync ho rahi hai ({bulkScan.historySyncProgress}%) — kuch seconds mein photos yahan dikh jayengi.
-                    </span>
-                  ) : (
-                    <span>
-                      Purani sabhi WhatsApp chats aur visiting card photos sync karne ke liye ek baar <strong>Fresh Full-History QR</strong> scan karein.
-                    </span>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  disabled={connecting}
-                  onClick={() => void handleConnect(true)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-amber-950 bg-white border border-amber-300 rounded-md hover:bg-amber-100 whitespace-nowrap cursor-pointer"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  Fresh Full-History QR
-                </button>
+              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600 leading-relaxed">
+                {bulkScan && bulkScan.historySyncProgress > 0 && !bulkScan.historySyncComplete ? (
+                  <span>
+                    WhatsApp chat history sync ho rahi hai ({bulkScan.historySyncProgress}%) — kuch seconds mein photos yahan dikh jayengi.
+                  </span>
+                ) : (
+                  <span>
+                    WhatsApp linked aur active hai — jab bhi koi client Visiting Card photo bhejega ya purani chat sync hogi, wo automatically yahan capture aur CRM mein save ho jayegi.
+                  </span>
+                )}
               </div>
             )}
           </section>

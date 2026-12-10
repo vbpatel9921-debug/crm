@@ -154,6 +154,24 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "crmName", "crmTagline", "crmLogoDataUrl", "companyName", "companyLogoDataUrl", "companyGstin", "companyPhone", "companyEmail", "companyAddress", "upiId", "bankDetails", "invoiceTemplate", "invoiceAccentColor", "invoicePrefix", "defaultGstRate", "invoiceFooterNote", "authorizedSignatory", "businessWhatsapp", "visitingCardRequestMsg", "defaultGreetingMsg", "defaultAdFormThankYou", "defaultFollowUpDays", "createdAt", "updatedAt"]
+    },
+    "WhatsAppSession": {
+      "title": "Persistent WhatsApp Web Session",
+      "description": "Encrypted/compressed Baileys WhatsApp Web session credentials and automation rules so users only scan the QR code once across refreshes and server restarts.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authArchive": { "type": "string", "maxLength": 700000, "description": "Gzipped base64 archive of registered WhatsApp Web auth credentials and Signal keys" },
+        "phoneNumber": { "type": "string", "maxLength": 32, "pattern": "^[0-9+\\-\\s]*$" },
+        "pushName": { "type": "string", "maxLength": 120 },
+        "autoAskCard": { "type": "boolean" },
+        "autoCaptureCard": { "type": "boolean" },
+        "autoSaveTextLeads": { "type": "boolean" },
+        "customAskCardMsg": { "type": "string", "maxLength": 800 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "authArchive", "phoneNumber", "pushName", "autoAskCard", "autoCaptureCard", "autoSaveTextLeads", "customAskCardMsg", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -163,6 +181,7 @@
     "/templates/{templateId}": { "schema": { "$ref": "#/entities/ReplyTemplate" }, "description": "WhatsApp reply templates." },
     "/leadForms/{formId}": { "schema": { "$ref": "#/entities/LeadForm" }, "description": "Public Meta Ad lead form configurations." },
     "/invoices/{invoiceId}": { "schema": { "$ref": "#/entities/Invoice" }, "description": "GST invoices and quotations." },
-    "/workspaceSettings/{userId}": { "schema": { "$ref": "#/entities/WorkspaceSettings" }, "description": "Owner CRM branding, company logo, invoice design, and workflow defaults." }
+    "/workspaceSettings/{userId}": { "schema": { "$ref": "#/entities/WorkspaceSettings" }, "description": "Owner CRM branding, company logo, invoice design, and workflow defaults." },
+    "/whatsappSessions/{userId}": { "schema": { "$ref": "#/entities/WhatsAppSession" }, "description": "Owner-private persistent WhatsApp Web linked device session and automation rules." }
   }
 }

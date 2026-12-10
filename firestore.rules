@@ -275,6 +275,30 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidWhatsAppSession(data) {
+      return data.keys().hasAll([
+          'ownerId', 'authArchive', 'phoneNumber', 'pushName',
+          'autoAskCard', 'autoCaptureCard', 'autoSaveTextLeads',
+          'customAskCardMsg', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'authArchive', 'phoneNumber', 'pushName',
+          'autoAskCard', 'autoCaptureCard', 'autoSaveTextLeads',
+          'customAskCardMsg', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.authArchive is string && data.authArchive.size() <= 700000
+        && data.phoneNumber is string && data.phoneNumber.size() <= 32 && data.phoneNumber.matches('^[0-9+\\-\\s]*$')
+        && data.pushName is string && data.pushName.size() <= 120
+        && data.autoAskCard is bool
+        && data.autoCaptureCard is bool
+        && data.autoSaveTextLeads is bool
+        && data.customAskCardMsg is string && data.customAskCardMsg.size() <= 800
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function hasValidOptionalCampaignRef(campaignId) {
       return campaignId == ''
         || (exists(/databases/$(database)/documents/campaigns/$(campaignId))
@@ -506,6 +530,39 @@ service cloud.firestore {
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time;
+
+      allow delete: if isVerifiedUser() && isValidId(userId) && userId == request.auth.uid;
+    }
+
+    match /whatsappSessions/{userId} {
+      allow get: if isVerifiedUser() && isValidId(userId) && userId == request.auth.uid;
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && userId == request.auth.uid
+        && isValidWhatsAppSession(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && userId == request.auth.uid
+        && isValidWhatsAppSession(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'authArchive', 'phoneNumber', 'pushName',
+            'autoAskCard', 'autoCaptureCard', 'autoSaveTextLeads',
+            'customAskCardMsg', 'updatedAt'
+          ])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'autoAskCard', 'autoCaptureCard', 'autoSaveTextLeads',
+            'customAskCardMsg', 'updatedAt'
+          ])
+        );
 
       allow delete: if isVerifiedUser() && isValidId(userId) && userId == request.auth.uid;
     }

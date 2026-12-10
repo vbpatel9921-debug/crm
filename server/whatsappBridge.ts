@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -9,12 +10,21 @@ import {
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   makeWASocket,
   useMultiFileAuthState,
   type Contact,
   type WASocket,
   type WAMessage,
 } from '@whiskeysockets/baileys';
+import {
+  deleteWhatsAppSessionFromCloud,
+  hasRegisteredLocalCreds,
+  loadWhatsAppSessionFromCloud,
+  packAuthDirToArchive,
+  saveWhatsAppSessionToCloud,
+  unpackArchiveToAuthDir,
+} from './whatsappSessionStore.ts';
 
 export interface VisitingCardExtraction {
   isVisitingCard: boolean;
@@ -92,6 +102,8 @@ export interface WhatsAppSessionPublicState {
   qrUpdatedAt: number | null;
   phoneNumber: string;
   pushName: string;
+  hasSavedSession: boolean;
+  sessionSavedInCloud: boolean;
   autoAskCard: boolean;
   autoCaptureCard: boolean;
   autoSaveTextLeads: boolean;
@@ -128,6 +140,18 @@ interface InternalSession {
   manualDisconnect: boolean;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   connectingLock: boolean;
+  // Persistent cloud session & auto-reconnect state
+  latestIdToken: string | null;
+  extractorFn: VisitingCardExtractorFn | null;
+  hasSavedSession: boolean;
+  sessionSavedInCloud: boolean;
+  cloudDocExists: boolean;
+  autoRestoreAttempted: boolean;
+  autoRestorePromise: Promise<boolean> | null;
+  cloudSaveTimer: ReturnType<typeof setTimeout> | null;
+  cloudSaveInFlight: boolean;
+  cloudSaveDirty: boolean;
+  lastSyncedFingerprint: string;
   // History sync & bulk visiting card scan state
   lidToPhoneJid: Map<string, string>;
   contactsByJid: Map<string, StoredContactMeta>;
@@ -136,6 +160,7 @@ interface InternalSession {
   scannedImageIds: Set<string>;
   bulkScan: BulkCardScanState;
   scanAbortRequested: boolean;
+  consecutiveFailures: number;
 }
 
 const DEFAULT_ASK_CARD_MSG =
@@ -386,6 +411,7 @@ function getOrCreateSession(userId: string): InternalSession {
   const existing = sessions.get(userId);
   if (existing) return existing;
 
+  const localHasCreds = hasRegisteredLocalCreds(getSafeAuthDir(userId));
   const created: InternalSession = {
     userId,
     socket: null,
@@ -407,6 +433,17 @@ function getOrCreateSession(userId: string): InternalSession {
     manualDisconnect: false,
     reconnectTimer: null,
     connectingLock: false,
+    latestIdToken: null,
+    extractorFn: null,
+    hasSavedSession: localHasCreds,
+    sessionSavedInCloud: false,
+    cloudDocExists: false,
+    autoRestoreAttempted: false,
+    autoRestorePromise: null,
+    cloudSaveTimer: null,
+    cloudSaveInFlight: false,
+    cloudSaveDirty: false,
+    lastSyncedFingerprint: '',
     lidToPhoneJid: new Map(),
     contactsByJid: new Map(),
     syncedChatJids: new Set(),
@@ -414,9 +451,114 @@ function getOrCreateSession(userId: string): InternalSession {
     scannedImageIds: new Set(),
     bulkScan: createEmptyBulkScanState(),
     scanAbortRequested: false,
+    consecutiveFailures: 0,
   };
   sessions.set(userId, created);
   return created;
+}
+
+function scheduleCloudSessionSync(s: InternalSession, delayMs = 2500): void {
+  if (s.manualDisconnect) return;
+  if (s.cloudSaveTimer) clearTimeout(s.cloudSaveTimer);
+  s.cloudSaveTimer = setTimeout(() => {
+    s.cloudSaveTimer = null;
+    void flushCloudSessionSync(s);
+  }, delayMs);
+}
+
+async function flushCloudSessionSync(s: InternalSession): Promise<void> {
+  if (s.manualDisconnect) return;
+  if (s.cloudSaveInFlight) {
+    s.cloudSaveDirty = true;
+    return;
+  }
+
+  const token = s.latestIdToken;
+  if (!token) return;
+
+  const authDir = getSafeAuthDir(s.userId);
+  const archive = packAuthDirToArchive(authDir);
+  if (!archive) return;
+
+  s.hasSavedSession = true;
+
+  const fingerprint = crypto
+    .createHash('sha256')
+    .update(
+      `${archive}|${s.phoneNumber}|${s.pushName}|${s.autoAskCard}|${s.autoCaptureCard}|${s.autoSaveTextLeads}|${s.customAskCardMsg}`,
+    )
+    .digest('hex');
+
+  if (fingerprint === s.lastSyncedFingerprint && s.sessionSavedInCloud) {
+    return;
+  }
+
+  s.cloudSaveInFlight = true;
+  s.cloudSaveDirty = false;
+  try {
+    const result = await saveWhatsAppSessionToCloud(
+      s.userId,
+      token,
+      {
+        authArchive: archive,
+        phoneNumber: s.phoneNumber,
+        pushName: s.pushName,
+        autoAskCard: s.autoAskCard,
+        autoCaptureCard: s.autoCaptureCard,
+        autoSaveTextLeads: s.autoSaveTextLeads,
+        customAskCardMsg: s.customAskCardMsg,
+      },
+      s.cloudDocExists,
+    );
+    s.cloudDocExists = result.exists;
+    if (result.ok) {
+      s.sessionSavedInCloud = true;
+      s.lastSyncedFingerprint = fingerprint;
+    }
+  } finally {
+    s.cloudSaveInFlight = false;
+    if (s.cloudSaveDirty && !s.manualDisconnect) {
+      s.cloudSaveDirty = false;
+      scheduleCloudSessionSync(s, 1500);
+    }
+  }
+}
+
+async function restoreSavedCredentialsIfNeeded(s: InternalSession): Promise<boolean> {
+  const authDir = getSafeAuthDir(s.userId);
+  if (hasRegisteredLocalCreds(authDir)) {
+    s.hasSavedSession = true;
+    return true;
+  }
+
+  if (!s.latestIdToken) return false;
+
+  const cloudSession = await loadWhatsAppSessionFromCloud(s.userId, s.latestIdToken);
+  if (!cloudSession) return false;
+
+  s.cloudDocExists = true;
+  const unpacked = unpackArchiveToAuthDir(cloudSession.authArchive, authDir);
+  if (!unpacked) return false;
+
+  s.hasSavedSession = true;
+  s.sessionSavedInCloud = true;
+  if (cloudSession.phoneNumber) s.phoneNumber = cloudSession.phoneNumber;
+  if (cloudSession.pushName) s.pushName = cloudSession.pushName;
+  s.autoAskCard = cloudSession.autoAskCard;
+  s.autoCaptureCard = cloudSession.autoCaptureCard;
+  s.autoSaveTextLeads = cloudSession.autoSaveTextLeads;
+  if (cloudSession.customAskCardMsg.trim()) {
+    s.customAskCardMsg = cloudSession.customAskCardMsg.trim().slice(0, 800);
+  }
+
+  s.lastSyncedFingerprint = crypto
+    .createHash('sha256')
+    .update(
+      `${cloudSession.authArchive}|${s.phoneNumber}|${s.pushName}|${s.autoAskCard}|${s.autoCaptureCard}|${s.autoSaveTextLeads}|${s.customAskCardMsg}`,
+    )
+    .digest('hex');
+
+  return true;
 }
 
 export function getWhatsAppStatus(userId: string): WhatsAppSessionPublicState {
@@ -428,6 +570,8 @@ export function getWhatsAppStatus(userId: string): WhatsAppSessionPublicState {
     qrUpdatedAt: s.qrUpdatedAt,
     phoneNumber: s.phoneNumber,
     pushName: s.pushName,
+    hasSavedSession: s.hasSavedSession,
+    sessionSavedInCloud: s.sessionSavedInCloud,
     autoAskCard: s.autoAskCard,
     autoCaptureCard: s.autoCaptureCard,
     autoSaveTextLeads: s.autoSaveTextLeads,
@@ -439,6 +583,69 @@ export function getWhatsAppStatus(userId: string): WhatsAppSessionPublicState {
   };
 }
 
+/**
+ * Checks status and, on a fresh server start or page reload, automatically restores
+ * the user's previously scanned WhatsApp session from Firestore and reconnects in the
+ * background so they never need to scan the QR code a second time.
+ */
+export async function getWhatsAppStatusWithAutoRestore(
+  userId: string,
+  idToken: string | undefined,
+  extractVisitingCard: VisitingCardExtractorFn,
+): Promise<WhatsAppSessionPublicState> {
+  const s = getOrCreateSession(userId);
+  if (idToken) s.latestIdToken = idToken;
+  s.extractorFn = extractVisitingCard;
+
+  if (
+    s.status === 'connected' ||
+    s.status === 'connecting' ||
+    s.status === 'qr' ||
+    s.manualDisconnect
+  ) {
+    return getWhatsAppStatus(userId);
+  }
+
+  if (s.autoRestoreAttempted) {
+    return getWhatsAppStatus(userId);
+  }
+
+  if (!s.autoRestorePromise) {
+    s.autoRestorePromise = (async () => {
+      try {
+        const restored = await restoreSavedCredentialsIfNeeded(s);
+        s.autoRestoreAttempted = true;
+        if (restored && !s.manualDisconnect && !s.connectingLock && s.status === 'disconnected') {
+          s.connectingLock = true;
+          s.status = 'connecting';
+          s.lastError = null;
+          s.consecutiveFailures = 0;
+          void startBaileysSocket(s, extractVisitingCard);
+          return true;
+        }
+        return false;
+      } finally {
+        s.autoRestorePromise = null;
+      }
+    })();
+  }
+
+  const startedReconnect = await s.autoRestorePromise;
+  if (startedReconnect) {
+    // Wait briefly so fast auto-reconnects return 'connected' immediately
+    const deadline = Date.now() + 1800;
+    while (Date.now() < deadline) {
+      const currentStatus = getWhatsAppStatus(userId).status;
+      if (currentStatus === 'connected' || currentStatus === 'qr' || currentStatus === 'disconnected') {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+  }
+
+  return getWhatsAppStatus(userId);
+}
+
 export function updateWhatsAppSettings(
   userId: string,
   settings: {
@@ -447,13 +654,18 @@ export function updateWhatsAppSettings(
     autoSaveTextLeads?: boolean;
     customAskCardMsg?: string;
   },
+  idToken?: string,
 ): WhatsAppSessionPublicState {
   const s = getOrCreateSession(userId);
+  if (idToken) s.latestIdToken = idToken;
   if (typeof settings.autoAskCard === 'boolean') s.autoAskCard = settings.autoAskCard;
   if (typeof settings.autoCaptureCard === 'boolean') s.autoCaptureCard = settings.autoCaptureCard;
   if (typeof settings.autoSaveTextLeads === 'boolean') s.autoSaveTextLeads = settings.autoSaveTextLeads;
   if (typeof settings.customAskCardMsg === 'string' && settings.customAskCardMsg.trim()) {
     s.customAskCardMsg = settings.customAskCardMsg.trim().slice(0, 800);
+  }
+  if (s.hasSavedSession) {
+    scheduleCloudSessionSync(s, 400);
   }
   return getWhatsAppStatus(userId);
 }
@@ -469,8 +681,29 @@ export async function sendDirectWhatsAppMessage(
   rawPhone: string,
   text: string,
   recipientName?: string,
+  idToken?: string,
+  extractVisitingCard?: VisitingCardExtractorFn,
 ): Promise<{ fromNumber: string; toPhone: string }> {
   const s = getOrCreateSession(userId);
+  if (idToken) s.latestIdToken = idToken;
+  if (extractVisitingCard) s.extractorFn = extractVisitingCard;
+
+  // If server just woke up and has a saved cloud session, auto-restore & wait briefly before sending
+  if ((!s.socket || s.status !== 'connected') && !s.manualDisconnect && s.extractorFn) {
+    if (s.status === 'disconnected' && !s.autoRestoreAttempted) {
+      await getWhatsAppStatusWithAutoRestore(userId, s.latestIdToken ?? undefined, s.extractorFn);
+    }
+    if (getWhatsAppStatus(userId).status === 'connecting') {
+      const waitDeadline = Date.now() + 6500;
+      while (Date.now() < waitDeadline) {
+        const currentStatus = getWhatsAppStatus(userId).status;
+        if (currentStatus === 'connected' && s.socket) break;
+        if (currentStatus === 'disconnected' || currentStatus === 'qr') break;
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+    }
+  }
+
   if (!s.socket || s.status !== 'connected') {
     throw new Error('WhatsApp Web is not connected. Scan the QR code first.');
   }
@@ -724,13 +957,21 @@ async function runBulkCardScanWorker(
   }
 }
 
-export async function disconnectWhatsApp(userId: string): Promise<WhatsAppSessionPublicState> {
+export async function disconnectWhatsApp(
+  userId: string,
+  idToken?: string,
+): Promise<WhatsAppSessionPublicState> {
   const s = getOrCreateSession(userId);
+  if (idToken) s.latestIdToken = idToken;
   s.manualDisconnect = true;
   s.scanAbortRequested = true;
   if (s.reconnectTimer) {
     clearTimeout(s.reconnectTimer);
     s.reconnectTimer = null;
+  }
+  if (s.cloudSaveTimer) {
+    clearTimeout(s.cloudSaveTimer);
+    s.cloudSaveTimer = null;
   }
 
   const sock = s.socket;
@@ -748,11 +989,20 @@ export async function disconnectWhatsApp(userId: string): Promise<WhatsAppSessio
   }
 
   clearAuthDir(userId);
+  if (s.latestIdToken) {
+    await deleteWhatsAppSessionFromCloud(userId, s.latestIdToken);
+  }
+
   s.status = 'disconnected';
   s.qrDataUrl = null;
   s.qrUpdatedAt = null;
   s.phoneNumber = '';
   s.pushName = '';
+  s.hasSavedSession = false;
+  s.sessionSavedInCloud = false;
+  s.cloudDocExists = false;
+  s.lastSyncedFingerprint = '';
+  s.autoRestoreAttempted = true;
   s.lastError = null;
   s.connectingLock = false;
   s.lidToPhoneJid.clear();
@@ -768,11 +1018,18 @@ export async function connectWhatsApp(
   userId: string,
   extractVisitingCard: VisitingCardExtractorFn,
   forceFresh = false,
+  idToken?: string,
 ): Promise<WhatsAppSessionPublicState> {
   const s = getOrCreateSession(userId);
+  if (idToken) s.latestIdToken = idToken;
+  s.extractorFn = extractVisitingCard;
 
   if (forceFresh) {
-    await disconnectWhatsApp(userId);
+    await disconnectWhatsApp(userId, s.latestIdToken ?? undefined);
+  } else if (s.status === 'disconnected') {
+    // Always try restoring saved Firestore credentials first before starting a new QR
+    await restoreSavedCredentialsIfNeeded(s);
+    s.autoRestoreAttempted = true;
   }
 
   if (s.status === 'connected' && s.socket) {
@@ -786,8 +1043,20 @@ export async function connectWhatsApp(
   s.connectingLock = true;
   s.status = 'connecting';
   s.lastError = null;
+  s.consecutiveFailures = 0;
 
   await startBaileysSocket(s, extractVisitingCard);
+
+  // Wait briefly (up to 3.5s) so the QR image or auto-reconnect state is returned immediately
+  const deadline = Date.now() + 3500;
+  while (Date.now() < deadline) {
+    const snap = getWhatsAppStatus(userId);
+    if (snap.qrDataUrl || snap.status === 'connected' || snap.status === 'disconnected') {
+      return snap;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+
   return getWhatsAppStatus(userId);
 }
 
@@ -807,20 +1076,39 @@ async function startBaileysSocket(
 
     const authDir = getSafeAuthDir(s.userId);
     const { state, saveCreds } = await useMultiFileAuthState(authDir);
+    if (state.creds.registered) {
+      s.hasSavedSession = true;
+    }
+
+    // Wrap Signal key writes so updated session/app-state keys are debounced-synced to Firestore
+    const originalKeysSet = state.keys.set.bind(state.keys);
+    state.keys.set = async (data) => {
+      await originalKeysSet(data);
+      if (state.creds.registered) {
+        scheduleCloudSessionSync(s, 3000);
+      }
+    };
 
     let version: [number, number, number] | undefined;
     try {
-      const latest = await fetchLatestBaileysVersion();
-      version = latest.version;
+      const latestWa = await fetchLatestWaWebVersion({});
+      if (Array.isArray(latestWa.version) && latestWa.version.length === 3) {
+        version = latestWa.version;
+      }
     } catch {
-      // fallback to bundled Baileys version
+      try {
+        const latest = await fetchLatestBaileysVersion();
+        version = latest.version;
+      } catch {
+        // fallback to bundled Baileys version
+      }
     }
 
     const sock = makeWASocket({
       ...(version ? { version } : {}),
       auth: state,
       logger: silentLogger,
-      browser: Browsers.macOS('Desktop'),
+      browser: Browsers.ubuntu('Chrome'),
       markOnlineOnConnect: false,
       syncFullHistory: true,
       generateHighQualityLinkPreview: false,
@@ -829,7 +1117,12 @@ async function startBaileysSocket(
     s.socket = sock;
 
     sock.ev.on('creds.update', () => {
-      void saveCreds();
+      void Promise.resolve(saveCreds()).then(() => {
+        if (state.creds.registered) {
+          s.hasSavedSession = true;
+          scheduleCloudSessionSync(s, 1800);
+        }
+      });
     });
 
     sock.ev.on('contacts.upsert', (contacts) => {
@@ -912,6 +1205,7 @@ async function startBaileysSocket(
       if (qr) {
         s.status = 'qr';
         s.lastError = null;
+        s.consecutiveFailures = 0;
         void QRCode.toDataURL(qr, {
           width: 280,
           margin: 2,
@@ -929,16 +1223,23 @@ async function startBaileysSocket(
       if (connection === 'open') {
         s.status = 'connected';
         s.connectingLock = false;
+        s.consecutiveFailures = 0;
         s.qrDataUrl = null;
         s.qrUpdatedAt = null;
         s.lastError = null;
-        s.phoneNumber = sock.user?.id ? formatPhoneFromJid(sock.user.id) : '';
-        s.pushName = sock.user?.name || 'WhatsApp Device';
+        s.hasSavedSession = true;
+        s.autoRestoreAttempted = true;
+        s.phoneNumber = sock.user?.id ? formatPhoneFromJid(sock.user.id) : s.phoneNumber;
+        s.pushName = sock.user?.name || s.pushName || 'WhatsApp Device';
+
+        // Flush registered credentials + keys to Firestore immediately so 2nd QR scan is never needed
+        scheduleCloudSessionSync(s, 700);
+
         pushEvent(s, {
           type: 'connected',
           senderName: s.pushName,
           senderPhone: s.phoneNumber,
-          summary: `WhatsApp Web linked successfully (${s.phoneNumber || 'Active Device'}). Syncing chats & visiting card photos...`,
+          summary: `WhatsApp Web linked (${s.phoneNumber || 'Active Device'}) — Permanent cloud session saved for auto-reconnect.`,
         });
       }
 
@@ -947,6 +1248,7 @@ async function startBaileysSocket(
         const statusCode = err?.output?.statusCode;
         const loggedOut =
           statusCode === DisconnectReason.loggedOut || statusCode === 401;
+        const isRegistered = Boolean(state.creds.registered || s.hasSavedSession);
 
         if (s.manualDisconnect) {
           s.status = 'disconnected';
@@ -957,25 +1259,57 @@ async function startBaileysSocket(
 
         if (loggedOut) {
           clearAuthDir(s.userId);
+          if (s.latestIdToken) {
+            void deleteWhatsAppSessionFromCloud(s.userId, s.latestIdToken);
+          }
           s.status = 'disconnected';
           s.connectingLock = false;
           s.qrDataUrl = null;
           s.phoneNumber = '';
           s.pushName = '';
+          s.hasSavedSession = false;
+          s.sessionSavedInCloud = false;
+          s.cloudDocExists = false;
+          s.lastSyncedFingerprint = '';
           s.lastError =
-            'WhatsApp session was logged out from your phone. Click Generate QR Code to reconnect.';
+            'WhatsApp session phone ke Linked Devices se logout ho gaya hai. Ek baar naya QR scan karke dobara link karein.';
           return;
         }
 
-        // Restart required (515 right after QR scan) or transient drop -> auto reconnect
+        const isExpectedRestart =
+          statusCode === DisconnectReason.restartRequired || statusCode === 515;
+
+        if (!isExpectedRestart) {
+          s.consecutiveFailures += 1;
+          // NEVER clear credentials if the user already paired once!
+          if (!isRegistered && (statusCode === 405 || statusCode === 428)) {
+            clearAuthDir(s.userId);
+          }
+
+          const maxRetries = isRegistered ? 8 : 4;
+          if (s.consecutiveFailures >= maxRetries) {
+            s.status = 'disconnected';
+            s.connectingLock = false;
+            s.qrDataUrl = null;
+            s.lastError = isRegistered
+              ? 'WhatsApp connection temporarily dropped. Aapka saved session safe hai — bina QR scan kiye "Reconnect Saved Session" par click karein.'
+              : `WhatsApp Web connection closed (${statusCode || 'network'}). Click Fresh QR to try again.`;
+            return;
+          }
+        }
+
+        // Restart required (515 right after QR scan) or transient drop -> auto reconnect with backoff
         s.status = 'connecting';
         s.qrDataUrl = null;
         if (s.reconnectTimer) clearTimeout(s.reconnectTimer);
+        const backoffMs = isExpectedRestart
+          ? 1200
+          : Math.min(25000, 1500 * Math.pow(2, Math.max(0, s.consecutiveFailures - 1)));
         s.reconnectTimer = setTimeout(() => {
           if (!s.manualDisconnect) {
             void startBaileysSocket(s, extractVisitingCard);
           }
-        }, 1500);
+        }, backoffMs);
       }
     });
 
