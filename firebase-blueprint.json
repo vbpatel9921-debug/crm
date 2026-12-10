@@ -1,0 +1,168 @@
+{
+  "entities": {
+    "Campaign": {
+      "title": "Ad Campaign",
+      "description": "A Facebook or Instagram Click-to-WhatsApp ad campaign with spend tracking and pre-filled WhatsApp link settings.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "platform": { "type": "string", "enum": ["facebook_ctwa", "instagram_ctwa", "facebook_lead_form"] },
+        "adSpend": { "type": "number" },
+        "whatsappNumber": { "type": "string", "maxLength": 24, "pattern": "^[0-9+\\-\\s]*$" },
+        "prefillMessage": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["active", "paused", "archived"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "platform", "adSpend", "whatsappNumber", "prefillMessage", "status", "createdAt", "updatedAt"]
+    },
+    "Lead": {
+      "title": "WhatsApp Ad Lead",
+      "description": "A prospective customer arriving from WhatsApp, Visiting Card scan, or a public Meta Ad lead form.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "firmName": { "type": "string", "maxLength": 140, "description": "Client firm or company name captured from visiting card or form" },
+        "phone": { "type": "string", "minLength": 6, "maxLength": 24, "pattern": "^[0-9+\\-\\s]+$" },
+        "city": { "type": "string", "maxLength": 80 },
+        "source": { "type": "string", "enum": ["facebook_ctwa", "instagram_ctwa", "facebook_lead_form", "direct_whatsapp"] },
+        "campaignId": { "type": "string", "maxLength": 128, "pattern": "^$|^[a-zA-Z0-9_\\-]+$" },
+        "campaignName": { "type": "string", "maxLength": 120 },
+        "adName": { "type": "string", "maxLength": 120 },
+        "formId": { "type": "string", "maxLength": 128, "pattern": "^$|^[a-zA-Z0-9_\\-]+$" },
+        "visitingCardStatus": { "type": "string", "enum": ["pending_card", "card_requested", "card_received"] },
+        "stage": { "type": "string", "enum": ["new", "contacted", "interested", "followup", "quoted", "won", "lost"] },
+        "dealValue": { "type": "number" },
+        "nextFollowUp": { "type": "string", "maxLength": 10, "pattern": "^$|^\\d{4}-\\d{2}-\\d{2}$" },
+        "lastMessage": { "type": "string", "maxLength": 500 },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "phone", "city", "source", "campaignId", "campaignName", "adName", "stage", "dealValue", "nextFollowUp", "lastMessage", "notes", "createdAt", "updatedAt"]
+    },
+    "LeadActivity": {
+      "title": "Lead Activity Log",
+      "description": "Chronological timeline entry for a lead.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["whatsapp", "call", "note", "stage_change"] },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 600 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "type", "summary", "createdAt"]
+    },
+    "ReplyTemplate": {
+      "title": "WhatsApp Reply Template",
+      "description": "Reusable personalized WhatsApp response template.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "category": { "type": "string", "enum": ["greeting", "followup", "pricing", "closing"] },
+        "body": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "category", "body", "createdAt", "updatedAt"]
+    },
+    "LeadForm": {
+      "title": "Facebook / Meta Ad Public Lead Form",
+      "description": "Shareable public lead capture form link for Facebook and Instagram Ads.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "businessName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "headline": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "description": { "type": "string", "maxLength": 500 },
+        "campaignId": { "type": "string", "maxLength": 128, "pattern": "^$|^[a-zA-Z0-9_\\-]+$" },
+        "campaignName": { "type": "string", "maxLength": 120 },
+        "askCity": { "type": "boolean" },
+        "askRequirement": { "type": "boolean" },
+        "customQuestion": { "type": "string", "maxLength": 160 },
+        "submitButtonText": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "thankYouMessage": { "type": "string", "maxLength": 300 },
+        "whatsappNumber": { "type": "string", "maxLength": 24, "pattern": "^[0-9+\\-\\s]*$" },
+        "redirectToWhatsapp": { "type": "boolean" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "businessName", "headline", "description", "campaignId", "campaignName", "askCity", "askRequirement", "customQuestion", "submitButtonText", "thankYouMessage", "whatsappNumber", "redirectToWhatsapp", "active", "createdAt", "updatedAt"]
+    },
+    "Invoice": {
+      "title": "GST Invoice & Quotation",
+      "description": "Customer invoice or quotation linked to a CRM lead.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "invoiceNumber": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "leadId": { "type": "string", "maxLength": 128, "pattern": "^$|^[a-zA-Z0-9_\\-]+$" },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "customerPhone": { "type": "string", "minLength": 6, "maxLength": 24, "pattern": "^[0-9+\\-\\s]+$" },
+        "customerCity": { "type": "string", "maxLength": 80 },
+        "businessName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "businessGstin": { "type": "string", "maxLength": 24 },
+        "upiId": { "type": "string", "maxLength": 80 },
+        "items": { "type": "array" },
+        "subtotal": { "type": "number" },
+        "gstRate": { "type": "number" },
+        "taxAmount": { "type": "number" },
+        "totalAmount": { "type": "number" },
+        "status": { "type": "string", "enum": ["draft", "sent", "paid", "overdue", "cancelled"] },
+        "issueDate": { "type": "string", "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "dueDate": { "type": "string", "maxLength": 10, "pattern": "^$|^\\d{4}-\\d{2}-\\d{2}$" },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "invoiceNumber", "leadId", "customerName", "customerPhone", "customerCity", "businessName", "businessGstin", "upiId", "items", "subtotal", "gstRate", "taxAmount", "totalAmount", "status", "issueDate", "dueDate", "notes", "createdAt", "updatedAt"]
+    },
+    "WorkspaceSettings": {
+      "title": "Workspace Branding & CRM Settings",
+      "description": "Owner-specific CRM name, CRM logo, company profile, invoice template design, company invoice logo, and WhatsApp/Ad Form defaults.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "crmName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "crmTagline": { "type": "string", "maxLength": 100 },
+        "crmLogoDataUrl": { "type": "string", "maxLength": 350000 },
+        "companyName": { "type": "string", "maxLength": 120 },
+        "companyLogoDataUrl": { "type": "string", "maxLength": 350000 },
+        "companyGstin": { "type": "string", "maxLength": 24 },
+        "companyPhone": { "type": "string", "maxLength": 24, "pattern": "^[0-9+\\-\\s]*$" },
+        "companyEmail": { "type": "string", "maxLength": 120 },
+        "companyAddress": { "type": "string", "maxLength": 300 },
+        "upiId": { "type": "string", "maxLength": 80 },
+        "bankDetails": { "type": "string", "maxLength": 300 },
+        "invoiceTemplate": { "type": "string", "enum": ["modern", "classic", "minimal"] },
+        "invoiceAccentColor": { "type": "string", "enum": ["#047857", "#0f172a", "#1d4ed8", "#4338ca", "#b45309", "#be123c"] },
+        "invoicePrefix": { "type": "string", "minLength": 1, "maxLength": 20 },
+        "defaultGstRate": { "type": "number" },
+        "invoiceFooterNote": { "type": "string", "maxLength": 500 },
+        "authorizedSignatory": { "type": "string", "maxLength": 80 },
+        "businessWhatsapp": { "type": "string", "maxLength": 24, "pattern": "^[0-9+\\-\\s]*$" },
+        "visitingCardRequestMsg": { "type": "string", "maxLength": 800 },
+        "defaultGreetingMsg": { "type": "string", "maxLength": 800 },
+        "defaultAdFormThankYou": { "type": "string", "maxLength": 300 },
+        "defaultFollowUpDays": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "crmName", "crmTagline", "crmLogoDataUrl", "companyName", "companyLogoDataUrl", "companyGstin", "companyPhone", "companyEmail", "companyAddress", "upiId", "bankDetails", "invoiceTemplate", "invoiceAccentColor", "invoicePrefix", "defaultGstRate", "invoiceFooterNote", "authorizedSignatory", "businessWhatsapp", "visitingCardRequestMsg", "defaultGreetingMsg", "defaultAdFormThankYou", "defaultFollowUpDays", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/campaigns/{campaignId}": { "schema": { "$ref": "#/entities/Campaign" }, "description": "Facebook/Instagram ad campaigns." },
+    "/leads/{leadId}": { "schema": { "$ref": "#/entities/Lead" }, "description": "WhatsApp, Visiting Card, and Meta Ad Form leads." },
+    "/leads/{leadId}/activities/{activityId}": { "schema": { "$ref": "#/entities/LeadActivity" }, "description": "Lead activity logs." },
+    "/templates/{templateId}": { "schema": { "$ref": "#/entities/ReplyTemplate" }, "description": "WhatsApp reply templates." },
+    "/leadForms/{formId}": { "schema": { "$ref": "#/entities/LeadForm" }, "description": "Public Meta Ad lead form configurations." },
+    "/invoices/{invoiceId}": { "schema": { "$ref": "#/entities/Invoice" }, "description": "GST invoices and quotations." },
+    "/workspaceSettings/{userId}": { "schema": { "$ref": "#/entities/WorkspaceSettings" }, "description": "Owner CRM branding, company logo, invoice design, and workflow defaults." }
+  }
+}

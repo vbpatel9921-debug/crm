@@ -1,0 +1,6 @@
+{
+  "name": "AdFlow WA CRM",
+  "description": "CRM for managing leads arriving directly on WhatsApp from Facebook and Instagram Click-to-WhatsApp ads, with campaign ROI tracking, follow-up queues, and reply templates.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

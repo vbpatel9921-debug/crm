@@ -1,0 +1,513 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: Default Deny All
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Global Primitive Helpers
+    // =========================================================================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isDocOwner() {
+      return isVerifiedUser() && existing().ownerId == request.auth.uid;
+    }
+
+    // =========================================================================
+    // Validation Blueprints (Synchronized with firebase-blueprint.json)
+    // =========================================================================
+    function isValidCampaign(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'platform', 'adSpend',
+          'whatsappNumber', 'prefillMessage', 'status',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'platform', 'adSpend',
+          'whatsappNumber', 'prefillMessage', 'status',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.platform in ['facebook_ctwa', 'instagram_ctwa', 'facebook_lead_form']
+        && data.adSpend is number && data.adSpend >= 0 && data.adSpend <= 1000000000
+        && data.whatsappNumber is string && data.whatsappNumber.size() <= 24 && data.whatsappNumber.matches('^[0-9+\\-\\s]*$')
+        && data.prefillMessage is string && data.prefillMessage.size() <= 300
+        && data.status in ['active', 'paused', 'archived']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLead(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'phone', 'city', 'source',
+          'campaignId', 'campaignName', 'adName', 'stage',
+          'dealValue', 'nextFollowUp', 'lastMessage', 'notes',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'firmName', 'phone', 'city', 'source',
+          'campaignId', 'campaignName', 'adName', 'formId',
+          'visitingCardStatus', 'stage', 'dealValue', 'nextFollowUp',
+          'lastMessage', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && (!('firmName' in data) || (data.firmName is string && data.firmName.size() <= 140))
+        && data.phone is string && data.phone.size() >= 6 && data.phone.size() <= 24 && data.phone.matches('^[0-9+\\-\\s]+$')
+        && data.city is string && data.city.size() <= 80
+        && data.source in ['facebook_ctwa', 'instagram_ctwa', 'facebook_lead_form', 'direct_whatsapp']
+        && data.campaignId is string && data.campaignId.size() <= 128 && data.campaignId.matches('^$|^[a-zA-Z0-9_\\-]+$')
+        && data.campaignName is string && data.campaignName.size() <= 120
+        && data.adName is string && data.adName.size() <= 120
+        && (!('formId' in data) || (data.formId is string && data.formId.size() <= 128 && data.formId.matches('^$|^[a-zA-Z0-9_\\-]+$')))
+        && (!('visitingCardStatus' in data) || (data.visitingCardStatus in ['pending_card', 'card_requested', 'card_received']))
+        && data.stage in ['new', 'contacted', 'interested', 'followup', 'quoted', 'won', 'lost']
+        && data.dealValue is number && data.dealValue >= 0 && data.dealValue <= 1000000000
+        && data.nextFollowUp is string && data.nextFollowUp.size() <= 10 && data.nextFollowUp.matches('^$|^\\d{4}-\\d{2}-\\d{2}$')
+        && data.lastMessage is string && data.lastMessage.size() <= 500
+        && data.notes is string && data.notes.size() <= 2000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPublicFormLead(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'phone', 'city', 'source',
+          'campaignId', 'campaignName', 'adName', 'formId', 'stage',
+          'dealValue', 'nextFollowUp', 'lastMessage', 'notes',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'firmName', 'phone', 'city', 'source',
+          'campaignId', 'campaignName', 'adName', 'formId',
+          'visitingCardStatus', 'stage', 'dealValue', 'nextFollowUp',
+          'lastMessage', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && isValidId(data.formId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && (!('firmName' in data) || (data.firmName is string && data.firmName.size() <= 140))
+        && data.phone is string && data.phone.size() >= 6 && data.phone.size() <= 24 && data.phone.matches('^[0-9+\\-\\s]+$')
+        && data.city is string && data.city.size() <= 80
+        && data.source == 'facebook_lead_form'
+        && data.campaignId is string && data.campaignId.size() <= 128 && data.campaignId.matches('^$|^[a-zA-Z0-9_\\-]+$')
+        && data.campaignName is string && data.campaignName.size() <= 120
+        && data.adName is string && data.adName.size() <= 120
+        && (!('visitingCardStatus' in data) || data.visitingCardStatus == 'pending_card')
+        && data.stage == 'new'
+        && data.dealValue == 0
+        && data.nextFollowUp == ''
+        && data.lastMessage is string && data.lastMessage.size() <= 500
+        && data.notes == ''
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+
+    function matchesActiveLeadForm(data) {
+      return exists(/databases/$(database)/documents/leadForms/$(data.formId))
+        && get(/databases/$(database)/documents/leadForms/$(data.formId)).data.active == true
+        && data.ownerId == get(/databases/$(database)/documents/leadForms/$(data.formId)).data.ownerId
+        && data.campaignId == get(/databases/$(database)/documents/leadForms/$(data.formId)).data.campaignId;
+    }
+
+    function isValidLeadActivity(data) {
+      return data.keys().hasAll(['ownerId', 'type', 'summary', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'type', 'summary', 'createdAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.type in ['whatsapp', 'call', 'note', 'stage_change']
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 600
+        && data.createdAt is timestamp;
+    }
+
+    function isValidTemplate(data) {
+      return data.keys().hasAll(['ownerId', 'title', 'category', 'body', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'category', 'body', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 80
+        && data.category in ['greeting', 'followup', 'pricing', 'closing']
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 1000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLeadForm(data) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'businessName', 'headline', 'description',
+          'campaignId', 'campaignName', 'askCity', 'askRequirement',
+          'customQuestion', 'submitButtonText', 'thankYouMessage',
+          'whatsappNumber', 'redirectToWhatsapp', 'active',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'businessName', 'headline', 'description',
+          'campaignId', 'campaignName', 'askCity', 'askRequirement',
+          'customQuestion', 'submitButtonText', 'thankYouMessage',
+          'whatsappNumber', 'redirectToWhatsapp', 'active',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.businessName is string && data.businessName.size() >= 1 && data.businessName.size() <= 100
+        && data.headline is string && data.headline.size() >= 1 && data.headline.size() <= 160
+        && data.description is string && data.description.size() <= 500
+        && data.campaignId is string && data.campaignId.size() <= 128 && data.campaignId.matches('^$|^[a-zA-Z0-9_\\-]+$')
+        && data.campaignName is string && data.campaignName.size() <= 120
+        && data.askCity is bool
+        && data.askRequirement is bool
+        && data.customQuestion is string && data.customQuestion.size() <= 160
+        && data.submitButtonText is string && data.submitButtonText.size() >= 1 && data.submitButtonText.size() <= 60
+        && data.thankYouMessage is string && data.thankYouMessage.size() <= 300
+        && data.whatsappNumber is string && data.whatsappNumber.size() <= 24 && data.whatsappNumber.matches('^[0-9+\\-\\s]*$')
+        && data.redirectToWhatsapp is bool
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInvoice(data) {
+      return data.keys().hasAll([
+          'ownerId', 'invoiceNumber', 'leadId', 'customerName', 'customerPhone',
+          'customerCity', 'businessName', 'businessGstin', 'upiId', 'items',
+          'subtotal', 'gstRate', 'taxAmount', 'totalAmount', 'status',
+          'issueDate', 'dueDate', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'invoiceNumber', 'leadId', 'customerName', 'customerPhone',
+          'customerCity', 'businessName', 'businessGstin', 'upiId', 'items',
+          'subtotal', 'gstRate', 'taxAmount', 'totalAmount', 'status',
+          'issueDate', 'dueDate', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.invoiceNumber is string && data.invoiceNumber.size() >= 1 && data.invoiceNumber.size() <= 40
+        && data.leadId is string && data.leadId.size() <= 128 && data.leadId.matches('^$|^[a-zA-Z0-9_\\-]+$')
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 120
+        && data.customerPhone is string && data.customerPhone.size() >= 6 && data.customerPhone.size() <= 24 && data.customerPhone.matches('^[0-9+\\-\\s]+$')
+        && data.customerCity is string && data.customerCity.size() <= 80
+        && data.businessName is string && data.businessName.size() >= 1 && data.businessName.size() <= 120
+        && data.businessGstin is string && data.businessGstin.size() <= 24
+        && data.upiId is string && data.upiId.size() <= 80
+        && data.items is list && data.items.size() >= 1 && data.items.size() <= 20 && data.items[0] is map
+        && data.subtotal is number && data.subtotal >= 0 && data.subtotal <= 1000000000
+        && data.gstRate is number && data.gstRate >= 0 && data.gstRate <= 28
+        && data.taxAmount is number && data.taxAmount >= 0 && data.taxAmount <= 1000000000
+        && data.totalAmount is number && data.totalAmount >= 0 && data.totalAmount <= 1000000000
+        && data.status in ['draft', 'sent', 'paid', 'overdue', 'cancelled']
+        && data.issueDate is string && data.issueDate.size() == 10 && data.issueDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.dueDate is string && data.dueDate.size() <= 10 && data.dueDate.matches('^$|^\\d{4}-\\d{2}-\\d{2}$')
+        && data.notes is string && data.notes.size() <= 1000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceSettings(data) {
+      return data.keys().hasAll([
+          'ownerId', 'crmName', 'crmTagline', 'crmLogoDataUrl',
+          'companyName', 'companyLogoDataUrl', 'companyGstin', 'companyPhone',
+          'companyEmail', 'companyAddress', 'upiId', 'bankDetails',
+          'invoiceTemplate', 'invoiceAccentColor', 'invoicePrefix', 'defaultGstRate',
+          'invoiceFooterNote', 'authorizedSignatory', 'businessWhatsapp',
+          'visitingCardRequestMsg', 'defaultGreetingMsg', 'defaultAdFormThankYou',
+          'defaultFollowUpDays', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'crmName', 'crmTagline', 'crmLogoDataUrl',
+          'companyName', 'companyLogoDataUrl', 'companyGstin', 'companyPhone',
+          'companyEmail', 'companyAddress', 'upiId', 'bankDetails',
+          'invoiceTemplate', 'invoiceAccentColor', 'invoicePrefix', 'defaultGstRate',
+          'invoiceFooterNote', 'authorizedSignatory', 'businessWhatsapp',
+          'visitingCardRequestMsg', 'defaultGreetingMsg', 'defaultAdFormThankYou',
+          'defaultFollowUpDays', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.crmName is string && data.crmName.size() >= 1 && data.crmName.size() <= 60
+        && data.crmTagline is string && data.crmTagline.size() <= 100
+        && data.crmLogoDataUrl is string && data.crmLogoDataUrl.size() <= 350000
+        && data.companyName is string && data.companyName.size() <= 120
+        && data.companyLogoDataUrl is string && data.companyLogoDataUrl.size() <= 350000
+        && data.companyGstin is string && data.companyGstin.size() <= 24
+        && data.companyPhone is string && data.companyPhone.size() <= 24 && data.companyPhone.matches('^[0-9+\\-\\s]*$')
+        && data.companyEmail is string && data.companyEmail.size() <= 120
+        && data.companyAddress is string && data.companyAddress.size() <= 300
+        && data.upiId is string && data.upiId.size() <= 80
+        && data.bankDetails is string && data.bankDetails.size() <= 300
+        && data.invoiceTemplate in ['modern', 'classic', 'minimal']
+        && data.invoiceAccentColor in ['#047857', '#0f172a', '#1d4ed8', '#4338ca', '#b45309', '#be123c']
+        && data.invoicePrefix is string && data.invoicePrefix.size() >= 1 && data.invoicePrefix.size() <= 20
+        && data.defaultGstRate is number && data.defaultGstRate >= 0 && data.defaultGstRate <= 28
+        && data.invoiceFooterNote is string && data.invoiceFooterNote.size() <= 500
+        && data.authorizedSignatory is string && data.authorizedSignatory.size() <= 80
+        && data.businessWhatsapp is string && data.businessWhatsapp.size() <= 24 && data.businessWhatsapp.matches('^[0-9+\\-\\s]*$')
+        && data.visitingCardRequestMsg is string && data.visitingCardRequestMsg.size() <= 800
+        && data.defaultGreetingMsg is string && data.defaultGreetingMsg.size() <= 800
+        && data.defaultAdFormThankYou is string && data.defaultAdFormThankYou.size() <= 300
+        && data.defaultFollowUpDays is number && data.defaultFollowUpDays >= 0 && data.defaultFollowUpDays <= 30
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function hasValidOptionalCampaignRef(campaignId) {
+      return campaignId == ''
+        || (exists(/databases/$(database)/documents/campaigns/$(campaignId))
+            && get(/databases/$(database)/documents/campaigns/$(campaignId)).data.ownerId == request.auth.uid);
+    }
+
+    function hasValidOptionalLeadRef(leadId) {
+      return leadId == ''
+        || (exists(/databases/$(database)/documents/leads/$(leadId))
+            && get(/databases/$(database)/documents/leads/$(leadId)).data.ownerId == request.auth.uid);
+    }
+
+    match /campaigns/{campaignId} {
+      allow get: if isVerifiedUser() && isValidId(campaignId) && existing().ownerId == request.auth.uid;
+      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(campaignId)
+        && isValidCampaign(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(campaignId)
+        && isValidCampaign(incoming())
+        && isDocOwner()
+        && existing().status != 'archived'
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'platform', 'adSpend', 'whatsappNumber', 'prefillMessage', 'status', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+        );
+
+      allow delete: if isVerifiedUser() && isValidId(campaignId) && isDocOwner();
+    }
+
+    match /leads/{leadId} {
+      allow get: if isVerifiedUser() && isValidId(leadId) && existing().ownerId == request.auth.uid;
+      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
+
+      allow create: if isValidId(leadId) && (
+        (
+          isVerifiedUser()
+          && isValidLead(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && hasValidOptionalCampaignRef(incoming().campaignId)
+        )
+        ||
+        (
+          isValidPublicFormLead(incoming())
+          && matchesActiveLeadForm(incoming())
+        )
+      );
+
+      allow update: if isVerifiedUser()
+        && isValidId(leadId)
+        && isValidLead(incoming())
+        && isDocOwner()
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['stage', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['nextFollowUp', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['visitingCardStatus', 'updatedAt'])
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'firmName', 'phone', 'city', 'source', 'campaignId',
+              'campaignName', 'adName', 'visitingCardStatus', 'stage', 'dealValue',
+              'nextFollowUp', 'lastMessage', 'notes', 'updatedAt'
+            ])
+            && (
+              incoming().campaignId == existing().campaignId
+              || hasValidOptionalCampaignRef(incoming().campaignId)
+            )
+          )
+        );
+
+      allow delete: if isVerifiedUser() && isValidId(leadId) && isDocOwner();
+
+      match /activities/{activityId} {
+        allow get: if isVerifiedUser()
+          && isValidId(leadId)
+          && isValidId(activityId)
+          && existing().ownerId == request.auth.uid
+          && exists(/databases/$(database)/documents/leads/$(leadId))
+          && get(/databases/$(database)/documents/leads/$(leadId)).data.ownerId == request.auth.uid;
+
+        allow list: if isVerifiedUser()
+          && existing().ownerId == request.auth.uid
+          && exists(/databases/$(database)/documents/leads/$(leadId))
+          && get(/databases/$(database)/documents/leads/$(leadId)).data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(leadId)
+          && isValidId(activityId)
+          && isValidLeadActivity(incoming())
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/leads/$(leadId))
+          && get(/databases/$(database)/documents/leads/$(leadId)).data.ownerId == request.auth.uid;
+
+        allow update: if false;
+
+        allow delete: if isVerifiedUser()
+          && isValidId(leadId)
+          && isValidId(activityId)
+          && existing().ownerId == request.auth.uid
+          && exists(/databases/$(database)/documents/leads/$(leadId))
+          && get(/databases/$(database)/documents/leads/$(leadId)).data.ownerId == request.auth.uid;
+      }
+    }
+
+    match /templates/{templateId} {
+      allow get: if isVerifiedUser() && isValidId(templateId) && existing().ownerId == request.auth.uid;
+      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(templateId)
+        && isValidTemplate(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(templateId)
+        && isValidTemplate(incoming())
+        && isDocOwner()
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'body', 'updatedAt']);
+
+      allow delete: if isVerifiedUser() && isValidId(templateId) && isDocOwner();
+    }
+
+    match /leadForms/{formId} {
+      allow get: if isValidId(formId)
+        && (existing().active == true || (isVerifiedUser() && existing().ownerId == request.auth.uid));
+      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(formId)
+        && isValidLeadForm(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && hasValidOptionalCampaignRef(incoming().campaignId);
+
+      allow update: if isVerifiedUser()
+        && isValidId(formId)
+        && isValidLeadForm(incoming())
+        && isDocOwner()
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['active', 'updatedAt'])
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'businessName', 'headline', 'description',
+              'campaignId', 'campaignName', 'askCity', 'askRequirement',
+              'customQuestion', 'submitButtonText', 'thankYouMessage',
+              'whatsappNumber', 'redirectToWhatsapp', 'active', 'updatedAt'
+            ])
+            && (
+              incoming().campaignId == existing().campaignId
+              || hasValidOptionalCampaignRef(incoming().campaignId)
+            )
+          )
+        );
+
+      allow delete: if isVerifiedUser() && isValidId(formId) && isDocOwner();
+    }
+
+    match /invoices/{invoiceId} {
+      allow get: if isVerifiedUser() && isValidId(invoiceId) && existing().ownerId == request.auth.uid;
+      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(invoiceId)
+        && isValidInvoice(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && hasValidOptionalLeadRef(incoming().leadId);
+
+      allow update: if isVerifiedUser()
+        && isValidId(invoiceId)
+        && isValidInvoice(incoming())
+        && isDocOwner()
+        && existing().status != 'cancelled'
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'invoiceNumber', 'leadId', 'customerName', 'customerPhone',
+              'customerCity', 'businessName', 'businessGstin', 'upiId',
+              'items', 'subtotal', 'gstRate', 'taxAmount', 'totalAmount',
+              'status', 'issueDate', 'dueDate', 'notes', 'updatedAt'
+            ])
+            && (
+              incoming().leadId == existing().leadId
+              || hasValidOptionalLeadRef(incoming().leadId)
+            )
+          )
+        );
+
+      allow delete: if isVerifiedUser() && isValidId(invoiceId) && isDocOwner();
+    }
+
+    match /workspaceSettings/{userId} {
+      allow get: if isVerifiedUser() && isValidId(userId) && userId == request.auth.uid;
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && userId == request.auth.uid
+        && isValidWorkspaceSettings(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && userId == request.auth.uid
+        && isValidWorkspaceSettings(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+
+      allow delete: if isVerifiedUser() && isValidId(userId) && userId == request.auth.uid;
+    }
+  }
+}
