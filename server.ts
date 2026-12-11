@@ -8,11 +8,15 @@ import {
   acknowledgeCapturedLeads,
   connectWhatsApp,
   disconnectWhatsApp,
+  fetchOlderWhatsAppHistory,
   getWhatsAppStatusWithAutoRestore,
   sendDirectWhatsAppMessage,
   startWhatsAppHistoryCardScan,
   stopWhatsAppBulkScan,
+  syncKnownCrmLeads,
   updateWhatsAppSettings,
+  type KnownCrmLeadSignature,
+  type VisitingCardBatchItem,
   type VisitingCardExtraction,
 } from './server/whatsappBridge.ts';
 
@@ -21,6 +25,7 @@ const __dirname = path.dirname(__filename);
 
 const PORT = 3000;
 const MODEL_NAME = 'gemini-4-hydrogen';
+const CARD_LITE_MODEL = 'gemini-3.5-flash-lite';
 
 interface FirebaseAppletConfig {
   apiKey?: string;
@@ -219,85 +224,249 @@ async function startServer() {
     }
   });
 
+  const CARD_OCR_SYSTEM_INSTRUCTION = `You are an expert OCR & Lead Capture AI for an Indian WhatsApp CRM.
+Detect BOTH:
+1. Physical printed Business/Visiting Cards (even if rotated, slightly angled, photographed on a table/desk/hand, or cropped), AND
+2. Digital / e-Visiting Cards or Business Contact Cards shared on WhatsApp that show a Firm/Company/Shop Name and Phone/Mobile number.
+Extract the contact person's full name, firm/company/shop name, primary mobile/WhatsApp phone number (normalized to "+91 XXXXX XXXXX" for 10-digit Indian numbers), alternate phone, email, city, full office/shop address, GSTIN (if printed), and business category/products.
+Set isVisitingCard to true if the image is a physical visiting card OR a digital business contact card with firm/business contact details.
+Set isVisitingCard to false ONLY for unrelated photos (selfies, memes, Good Morning greetings, festival wishes, pure product photos without business contact card info, UPI/payment screenshots, or blank/unreadable images).
+If a field is not printed on the card, return an empty string "". Never hallucinate phone numbers.`;
+
+  function isQuotaOrRateLimitErr(err: unknown): boolean {
+    const raw = err instanceof Error ? err.message : String(err);
+    return /429|RESOURCE_EXHAUSTED|quota|rate.?limit/i.test(raw);
+  }
+
+  function getCardThinkingConfig(model: string) {
+    return model === CARD_LITE_MODEL
+      ? { thinkingLevel: ThinkingLevel.MINIMAL }
+      : { thinkingLevel: ThinkingLevel.LOW };
+  }
+
   async function extractVisitingCardWithGemini(params: {
     imageBase64: string;
     imageMimeType: string;
     senderPhoneHint?: string;
   }): Promise<VisitingCardExtraction> {
     const ai = getAiClient();
-    const response = await ai.models.generateContent({
-      model: MODEL_NAME,
-      contents: {
-        parts: [
-          {
-            inlineData: {
-              mimeType: params.imageMimeType,
-              data: params.imageBase64,
+    const modelsToTry = [CARD_LITE_MODEL, MODEL_NAME];
+    let lastErr: unknown;
+
+    for (let i = 0; i < modelsToTry.length; i += 1) {
+      const model = modelsToTry[i];
+      try {
+        const response = await ai.models.generateContent({
+          model,
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: params.imageMimeType,
+                  data: params.imageBase64,
+                },
+              },
+              {
+                text: `Read this Indian/international Business Visiting Card carefully and extract every detail accurately.${
+                  params.senderPhoneHint
+                    ? ` Fallback WhatsApp sender phone if missing on card: ${String(params.senderPhoneHint).slice(0, 24)}`
+                    : ''
+                }`,
+              },
+            ],
+          },
+          config: {
+            systemInstruction: `${CARD_OCR_SYSTEM_INSTRUCTION}\nAlso draft a polite, warm Hinglish WhatsApp confirmation message thanking them for sending their visiting card (mentioning their Name and Firm Name).`,
+            thinkingConfig: getCardThinkingConfig(model),
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                isVisitingCard: { type: Type.BOOLEAN },
+                name: { type: Type.STRING },
+                firmName: { type: Type.STRING },
+                phone: { type: Type.STRING },
+                altPhone: { type: Type.STRING },
+                email: { type: Type.STRING },
+                city: { type: Type.STRING },
+                address: { type: Type.STRING },
+                gstin: { type: Type.STRING },
+                businessType: { type: Type.STRING },
+                welcomeReply: { type: Type.STRING },
+              },
+              required: [
+                'isVisitingCard',
+                'name',
+                'firmName',
+                'phone',
+                'altPhone',
+                'email',
+                'city',
+                'address',
+                'gstin',
+                'businessType',
+                'welcomeReply',
+              ],
             },
           },
-          {
-            text: `Read this Indian/international Business Visiting Card carefully and extract every detail accurately.${
-              params.senderPhoneHint
-                ? ` Fallback WhatsApp sender phone if missing on card: ${String(params.senderPhoneHint).slice(0, 24)}`
-                : ''
-            }`,
-          },
-        ],
+        });
+
+        const parsed = JSON.parse((response.text ?? '{}').trim()) as Partial<VisitingCardExtraction>;
+        return {
+          isVisitingCard: Boolean(parsed.isVisitingCard),
+          name: String(parsed.name ?? ''),
+          firmName: String(parsed.firmName ?? ''),
+          phone: String(parsed.phone ?? ''),
+          altPhone: String(parsed.altPhone ?? ''),
+          email: String(parsed.email ?? ''),
+          city: String(parsed.city ?? ''),
+          address: String(parsed.address ?? ''),
+          gstin: String(parsed.gstin ?? ''),
+          businessType: String(parsed.businessType ?? ''),
+          welcomeReply: String(parsed.welcomeReply ?? ''),
+        };
+      } catch (err) {
+        lastErr = err;
+        // If this model hit 429/quota or is unavailable, automatically try the alternate free-tier model
+        if (i < modelsToTry.length - 1 && (isQuotaOrRateLimitErr(err) || /NOT_FOUND|404/i.test(String(err)))) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    throw lastErr instanceof Error ? lastErr : new Error('Visiting card OCR failed.');
+  }
+
+  async function extractVisitingCardBatchWithGemini(
+    items: VisitingCardBatchItem[],
+  ): Promise<VisitingCardExtraction[]> {
+    if (items.length === 0) return [];
+    if (items.length === 1) {
+      return [await extractVisitingCardWithGemini(items[0])];
+    }
+
+    const ai = getAiClient();
+    const parts: Array<
+      | { text: string }
+      | { inlineData: { mimeType: string; data: string } }
+    > = [
+      {
+        text: `Analyze ALL ${items.length} WhatsApp photos below independently. Return a JSON array with EXACTLY ${items.length} objects (one for each index 0 to ${items.length - 1}) in exact index order.`,
       },
-      config: {
-        systemInstruction: `You are an expert OCR & Lead Capture AI for an Indian WhatsApp CRM.
-Extract the contact person's full name, firm/company name, primary mobile/WhatsApp phone number (normalized to "+91 XXXXX XXXXX" for 10-digit Indian numbers), alternate phone, email, city, full office/shop address, GSTIN (if printed), and business category/products.
-Also draft a polite, warm Hinglish WhatsApp confirmation message thanking them for sending their visiting card (mentioning their Name and Firm Name).
-If this image is NOT a business/visiting card, set isVisitingCard to false.
-If a field is not printed on the card, return an empty string "". Never hallucinate phone numbers.`,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            isVisitingCard: { type: Type.BOOLEAN },
-            name: { type: Type.STRING },
-            firmName: { type: Type.STRING },
-            phone: { type: Type.STRING },
-            altPhone: { type: Type.STRING },
-            email: { type: Type.STRING },
-            city: { type: Type.STRING },
-            address: { type: Type.STRING },
-            gstin: { type: Type.STRING },
-            businessType: { type: Type.STRING },
-            welcomeReply: { type: Type.STRING },
-          },
-          required: [
-            'isVisitingCard',
-            'name',
-            'firmName',
-            'phone',
-            'altPhone',
-            'email',
-            'city',
-            'address',
-            'gstin',
-            'businessType',
-            'welcomeReply',
-          ],
+    ];
+
+    items.forEach((item, idx) => {
+      parts.push({
+        text: `--- PHOTO INDEX ${idx} ---${
+          item.senderPhoneHint
+            ? ` (Fallback WhatsApp sender phone ONLY if missing on card: ${String(item.senderPhoneHint).slice(0, 24)})`
+            : ''
+        }`,
+      });
+      parts.push({
+        inlineData: {
+          mimeType: item.imageMimeType,
+          data: item.imageBase64,
         },
-      },
+      });
     });
 
-    const parsed = JSON.parse((response.text ?? '{}').trim()) as Partial<VisitingCardExtraction>;
-    return {
-      isVisitingCard: Boolean(parsed.isVisitingCard),
-      name: String(parsed.name ?? ''),
-      firmName: String(parsed.firmName ?? ''),
-      phone: String(parsed.phone ?? ''),
-      altPhone: String(parsed.altPhone ?? ''),
-      email: String(parsed.email ?? ''),
-      city: String(parsed.city ?? ''),
-      address: String(parsed.address ?? ''),
-      gstin: String(parsed.gstin ?? ''),
-      businessType: String(parsed.businessType ?? ''),
-      welcomeReply: String(parsed.welcomeReply ?? ''),
-    };
+    const modelsToTry = [CARD_LITE_MODEL, MODEL_NAME];
+    let lastErr: unknown;
+
+    for (let i = 0; i < modelsToTry.length; i += 1) {
+      const model = modelsToTry[i];
+      try {
+        const response = await ai.models.generateContent({
+          model,
+          contents: { parts },
+          config: {
+            systemInstruction: `${CARD_OCR_SYSTEM_INSTRUCTION}\nYou are analyzing a batch of ${items.length} separate WhatsApp photos indexed 0 to ${items.length - 1}. Never mix details from one photo into another photo. Always return an entry for every index 0..${items.length - 1}.`,
+            thinkingConfig: getCardThinkingConfig(model),
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  index: { type: Type.INTEGER },
+                  isVisitingCard: { type: Type.BOOLEAN },
+                  name: { type: Type.STRING },
+                  firmName: { type: Type.STRING },
+                  phone: { type: Type.STRING },
+                  altPhone: { type: Type.STRING },
+                  email: { type: Type.STRING },
+                  city: { type: Type.STRING },
+                  address: { type: Type.STRING },
+                  gstin: { type: Type.STRING },
+                  businessType: { type: Type.STRING },
+                },
+                required: [
+                  'index',
+                  'isVisitingCard',
+                  'name',
+                  'firmName',
+                  'phone',
+                  'altPhone',
+                  'email',
+                  'city',
+                  'address',
+                  'gstin',
+                  'businessType',
+                ],
+              },
+            },
+          },
+        });
+
+        const parsedList = JSON.parse((response.text ?? '[]').trim()) as Array<
+          Partial<VisitingCardExtraction> & { index?: number }
+        >;
+        if (!Array.isArray(parsedList)) {
+          throw new Error('Batch OCR returned non-array response.');
+        }
+
+        const byIndex = new Map<number, Partial<VisitingCardExtraction>>();
+        parsedList.forEach((row, pos) => {
+          const targetIdx =
+            typeof row.index === 'number' &&
+            Number.isInteger(row.index) &&
+            row.index >= 0 &&
+            row.index < items.length
+              ? row.index
+              : pos;
+          if (!byIndex.has(targetIdx)) {
+            byIndex.set(targetIdx, row);
+          }
+        });
+
+        return items.map((_, idx) => {
+          const row = byIndex.get(idx) ?? {};
+          return {
+            isVisitingCard: Boolean(row.isVisitingCard),
+            name: String(row.name ?? ''),
+            firmName: String(row.firmName ?? ''),
+            phone: String(row.phone ?? ''),
+            altPhone: String(row.altPhone ?? ''),
+            email: String(row.email ?? ''),
+            city: String(row.city ?? ''),
+            address: String(row.address ?? ''),
+            gstin: String(row.gstin ?? ''),
+            businessType: String(row.businessType ?? ''),
+            welcomeReply: '',
+          };
+        });
+      } catch (err) {
+        lastErr = err;
+        if (i < modelsToTry.length - 1 && (isQuotaOrRateLimitErr(err) || /NOT_FOUND|404/i.test(String(err)))) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    throw lastErr instanceof Error ? lastErr : new Error('Batch visiting card OCR failed.');
   }
 
   // =========================================================================
@@ -405,7 +574,8 @@ If a field is not printed on the card, return an empty string "". Never hallucin
       };
       const status = startWhatsAppHistoryCardScan(userId, extractVisitingCardWithGemini, {
         rescanAll: Boolean(rescanAll),
-        maxImages: typeof maxImages === 'number' ? maxImages : 120,
+        maxImages: typeof maxImages === 'number' ? maxImages : 2500,
+        extractBatch: extractVisitingCardBatchWithGemini,
       });
       res.json(status);
     } catch (err) {
@@ -415,10 +585,41 @@ If a field is not printed on the card, return an empty string "". Never hallucin
     }
   });
 
+  app.post('/api/whatsapp/fetch-more-history', verifyFirebaseToken, async (req: AuthedRequest, res: Response) => {
+    try {
+      const userId = req.userId!;
+      const status = await fetchOlderWhatsAppHistory(userId);
+      res.json(status);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to load older WhatsApp chats.',
+      });
+    }
+  });
+
   app.post('/api/whatsapp/stop-scan', verifyFirebaseToken, (req: AuthedRequest, res: Response) => {
     const userId = req.userId!;
     const status = stopWhatsAppBulkScan(userId);
     res.json(status);
+  });
+
+  app.post('/api/whatsapp/sync-known-leads', verifyFirebaseToken, (req: AuthedRequest, res: Response) => {
+    const userId = req.userId!;
+    const { leads } = (req.body ?? {}) as { leads?: unknown };
+    const safeLeads: KnownCrmLeadSignature[] = Array.isArray(leads)
+      ? leads
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .slice(0, 2000)
+          .map((item) => ({
+            phone: typeof item.phone === 'string' ? item.phone.slice(0, 32) : '',
+            name: typeof item.name === 'string' ? item.name.slice(0, 120) : '',
+            firmName: typeof item.firmName === 'string' ? item.firmName.slice(0, 140) : '',
+            hasCard: Boolean(item.hasCard),
+            notes: typeof item.notes === 'string' ? item.notes.slice(0, 600) : '',
+          }))
+      : [];
+    syncKnownCrmLeads(userId, safeLeads);
+    res.json({ ok: true, count: safeLeads.length });
   });
 
   // =========================================================================

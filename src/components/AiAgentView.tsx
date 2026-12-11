@@ -44,6 +44,7 @@ import {
   getTodayISO,
   interpolateTemplate,
 } from '../utils/whatsapp';
+import { findDuplicateLead, mergeUniqueNotes } from '../utils/leadDedupe';
 
 interface Props {
   uid: string;
@@ -134,12 +135,6 @@ export function AiAgentView({
       ? `${window.location.origin}/api/webhooks/whatsapp`
       : '/api/webhooks/whatsapp';
 
-  const findExistingLeadByPhone = (rawPhone: string): Lead | undefined => {
-    const targetDigits = cleanPhoneForWhatsApp(rawPhone);
-    if (targetDigits.length < 8) return undefined;
-    return leads.find((l) => cleanPhoneForWhatsApp(l.phone) === targetDigits);
-  };
-
   const buildVisitingCardNotes = (res: VisitingCardScanResult): string => {
     const parts: string[] = ['Auto-captured from WhatsApp Visiting Card'];
     if (res.businessType) parts.push(`Business: ${res.businessType}`);
@@ -165,9 +160,17 @@ export function AiAgentView({
       return;
     }
 
-    const existing = findExistingLeadByPhone(finalPhone);
-    if (existing) {
-      setCardDuplicateLead(existing);
+    const dupMatch = findDuplicateLead(leads, {
+      phone: finalPhone,
+      altPhone: res.altPhone,
+      name: finalName,
+      firmName: res.firmName,
+    });
+    if (dupMatch) {
+      setCardDuplicateLead(dupMatch.lead);
+      onNotify(
+        `Duplicate blocked — "${dupMatch.lead.name}" (${dupMatch.lead.phone}) pehle se CRM mein saved hai.`,
+      );
       return;
     }
 
@@ -203,11 +206,16 @@ export function AiAgentView({
 
   const handleUpdateExistingFromCard = async () => {
     if (!cardDuplicateLead || !cardResult) return;
+    if (cardDuplicateLead.visitingCardStatus === 'card_received') {
+      onNotify(`"${cardDuplicateLead.name}" ka Visiting Card pehle se CRM mein saved hai.`);
+      return;
+    }
     setSavingCardLead(true);
     try {
-      const mergedNotes = [cardDuplicateLead.notes, buildVisitingCardNotes(cardResult)]
-        .filter(Boolean)
-        .join('\n');
+      const mergedNotes = mergeUniqueNotes(
+        cardDuplicateLead.notes,
+        buildVisitingCardNotes(cardResult),
+      );
       await updateLeadDetails(cardDuplicateLead.id, {
         name: cardResult.name || cardDuplicateLead.name,
         firmName: cardResult.firmName || cardDuplicateLead.firmName,
@@ -392,7 +400,37 @@ export function AiAgentView({
       });
       setWaSummary(res.summary);
       setFoundLeads(res.leads);
-      setSelectedIndices(new Set(res.leads.map((_, i) => i)));
+      // Pre-select ONLY leads not already present in CRM (skip duplicates automatically)
+      const uniqueIndices = new Set<number>();
+      const seenBatch: Lead[] = [...leads];
+      res.leads.forEach((item, idx) => {
+        const dup = findDuplicateLead(seenBatch, {
+          phone: item.phone,
+          name: item.name,
+          firmName: item.firmName,
+        });
+        if (!dup) {
+          uniqueIndices.add(idx);
+          seenBatch.push({
+            id: `preview_${idx}`,
+            ownerId: uid,
+            name: item.name || '',
+            firmName: item.firmName || '',
+            phone: item.phone || '',
+            city: item.city || '',
+            source: 'direct_whatsapp',
+            campaignId: '',
+            campaignName: '',
+            adName: '',
+            stage: 'new',
+            dealValue: 0,
+            nextFollowUp: '',
+            lastMessage: '',
+            notes: '',
+          });
+        }
+      });
+      setSelectedIndices(uniqueIndices);
     } catch (err) {
       setWaError(err instanceof Error ? err.message : 'Failed to scan WhatsApp content.');
     } finally {
@@ -406,15 +444,27 @@ export function AiAgentView({
 
     setImportingLeads(true);
     let added = 0;
+    let skippedDuplicates = 0;
+    const workingLeads: Lead[] = [...leads];
     try {
       for (const item of toImport) {
         if (cleanPhoneForWhatsApp(item.phone).length < 6) continue;
+        if (
+          findDuplicateLead(workingLeads, {
+            phone: item.phone,
+            name: item.name,
+            firmName: item.firmName,
+          })
+        ) {
+          skippedDuplicates += 1;
+          continue;
+        }
         const matchedCampaign = campaigns.find(
           (c) =>
             item.campaignHint &&
             c.name.toLowerCase().includes(item.campaignHint.toLowerCase()),
         );
-        await createLead(uid, {
+        const newId = await createLead(uid, {
           name: item.name || 'WhatsApp Lead',
           firmName: item.firmName || '',
           phone: item.phone,
@@ -429,9 +479,31 @@ export function AiAgentView({
           lastMessage: item.lastMessage || item.requirement,
           notes: item.requirement ? `AI Requirement: ${item.requirement}` : '',
         });
+        workingLeads.push({
+          id: newId,
+          ownerId: uid,
+          name: item.name || 'WhatsApp Lead',
+          firmName: item.firmName || '',
+          phone: item.phone,
+          city: item.city || '',
+          source: matchedCampaign ? matchedCampaign.platform : 'direct_whatsapp',
+          campaignId: matchedCampaign?.id ?? '',
+          campaignName: matchedCampaign?.name || item.campaignHint || 'WhatsApp Web AI Scan',
+          adName: '',
+          visitingCardStatus: item.hasVisitingCard ? 'card_received' : 'pending_card',
+          stage: 'new',
+          dealValue: Number(item.estimatedBudget) || 0,
+          nextFollowUp: getTodayISO(),
+          lastMessage: item.lastMessage || item.requirement,
+          notes: item.requirement ? `AI Requirement: ${item.requirement}` : '',
+        });
         added += 1;
       }
-      onNotify(`Imported ${added} new lead${added === 1 ? '' : 's'} into CRM.`);
+      onNotify(
+        skippedDuplicates > 0
+          ? `Imported ${added} new lead${added === 1 ? '' : 's'} (${skippedDuplicates} duplicate skipped).`
+          : `Imported ${added} new lead${added === 1 ? '' : 's'} into CRM.`,
+      );
       setFoundLeads([]);
       setSelectedIndices(new Set());
       setWaRawText('');
@@ -637,24 +709,30 @@ export function AiAgentView({
               </div>
             )}
 
-            {/* Duplicate phone prompt */}
+            {/* Duplicate party / phone blocked notice */}
             {cardDuplicateLead && cardResult && (
               <div className="p-4 bg-amber-50 border border-amber-200 rounded-lg space-y-2.5 text-xs">
                 <p className="font-semibold text-amber-900">
-                  Phone {cardDuplicateLead.phone} already exists under "{cardDuplicateLead.name}".
+                  {cardDuplicateLead.visitingCardStatus === 'card_received'
+                    ? `Duplicate Blocked: "${cardDuplicateLead.name}"${cardDuplicateLead.firmName ? ` (${cardDuplicateLead.firmName})` : ''} · ${cardDuplicateLead.phone} ka Visiting Card pehle se CRM mein saved hai.`
+                    : `Party "${cardDuplicateLead.name}" (${cardDuplicateLead.phone}) pehle se CRM mein hai.`}
                 </p>
                 <p className="text-amber-800">
-                  Update that lead with Firm Name ({cardResult.firmName || '—'}) and mark Visiting Card as Saved?
+                  {cardDuplicateLead.visitingCardStatus === 'card_received'
+                    ? 'Ek hi party/mobile number ki details CRM mein sirf 1 baar save hoti hain — dobara add nahi ki jayegi.'
+                    : `Nayi duplicate entry nahi banegi. Kya is existing lead mein Firm Name (${cardResult.firmName || '—'}) aur Visiting Card details update karein?`}
                 </p>
                 <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={savingCardLead}
-                    onClick={() => void handleUpdateExistingFromCard()}
-                    className="px-3 py-1.5 font-semibold text-white bg-emerald-700 rounded-md hover:bg-emerald-800 cursor-pointer"
-                  >
-                    Update Existing Lead
-                  </button>
+                  {cardDuplicateLead.visitingCardStatus !== 'card_received' && (
+                    <button
+                      type="button"
+                      disabled={savingCardLead}
+                      onClick={() => void handleUpdateExistingFromCard()}
+                      className="px-3 py-1.5 font-semibold text-white bg-emerald-700 rounded-md hover:bg-emerald-800 cursor-pointer"
+                    >
+                      Update Existing Lead
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => onSelectLead(cardDuplicateLead)}
@@ -1021,19 +1099,25 @@ export function AiAgentView({
               {foundLeads.length > 0 && (
                 <div className="divide-y divide-slate-100">
                   {foundLeads.map((item, idx) => {
-                    const checked = selectedIndices.has(idx);
+                    const existingDup = findDuplicateLead(leads, {
+                      phone: item.phone,
+                      name: item.name,
+                      firmName: item.firmName,
+                    });
+                    const checked = !existingDup && selectedIndices.has(idx);
                     return (
                       <div key={idx} className="py-3.5 flex items-start gap-3">
                         <input
                           type="checkbox"
                           checked={checked}
+                          disabled={Boolean(existingDup)}
                           onChange={(e) => {
                             const next = new Set(selectedIndices);
                             if (e.target.checked) next.add(idx);
                             else next.delete(idx);
                             setSelectedIndices(next);
                           }}
-                          className="mt-1 rounded border-slate-300 text-emerald-700"
+                          className="mt-1 rounded border-slate-300 text-emerald-700 disabled:opacity-40"
                         />
                         <div className="flex-1 min-w-0 space-y-1">
                           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1053,12 +1137,18 @@ export function AiAgentView({
                             </div>
                             <span
                               className={`text-xs font-semibold ${
-                                item.hasVisitingCard ? 'text-emerald-700' : 'text-amber-700'
+                                existingDup
+                                  ? 'text-slate-500'
+                                  : item.hasVisitingCard
+                                    ? 'text-emerald-700'
+                                    : 'text-amber-700'
                               }`}
                             >
-                              {item.hasVisitingCard
-                                ? 'Visiting Card Info Found'
-                                : 'No Visiting Card — Auto-Request Ready'}
+                              {existingDup
+                                ? 'Already in CRM (Duplicate Skipped)'
+                                : item.hasVisitingCard
+                                  ? 'Visiting Card Info Found'
+                                  : 'No Visiting Card — Auto-Request Ready'}
                             </span>
                           </div>
 

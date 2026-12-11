@@ -23,6 +23,7 @@ export interface CapturedWhatsAppLead {
   name: string;
   firmName: string;
   phone: string;
+  altPhone?: string;
   city: string;
   address: string;
   email: string;
@@ -36,18 +37,21 @@ export interface CapturedWhatsAppLead {
 
 export interface BulkCardScanState {
   running: boolean;
+  fetchingOlderHistory?: boolean;
   historySyncProgress: number;
   historySyncComplete: boolean;
   totalChatsSynced: number;
   totalImagesFound: number;
   imagesScanned: number;
   cardsCaptured: number;
+  duplicatesSkipped?: number;
   skippedNonCards: number;
   errorsCount: number;
   currentContact: string;
   startedAt: string | null;
   finishedAt: string | null;
   lastMessage: string | null;
+  lastError?: string | null;
 }
 
 export interface WhatsAppBridgeStatus {
@@ -127,6 +131,24 @@ export async function startBulkVisitingCardScan(options?: {
 
 export async function stopBulkVisitingCardScan(): Promise<WhatsAppBridgeStatus> {
   return requestJson<WhatsAppBridgeStatus>('/api/whatsapp/stop-scan', 'POST', {});
+}
+
+export async function fetchOlderWhatsAppHistory(): Promise<WhatsAppBridgeStatus> {
+  return requestJson<WhatsAppBridgeStatus>('/api/whatsapp/fetch-more-history', 'POST', {});
+}
+
+export interface KnownCrmLeadPayload {
+  phone: string;
+  name: string;
+  firmName: string;
+  hasCard: boolean;
+  notes?: string;
+}
+
+export async function syncKnownLeadsToWhatsAppBridge(
+  leads: KnownCrmLeadPayload[],
+): Promise<void> {
+  await requestJson<{ ok: boolean }>('/api/whatsapp/sync-known-leads', 'POST', { leads });
 }
 
 export interface DirectSendResult {

@@ -38,6 +38,7 @@ import {
   ackWhatsAppCapturedLeads,
   fetchWhatsAppStatus,
   sendDirectWhatsAppMsg,
+  syncKnownLeadsToWhatsAppBridge,
   type SendWhatsAppRequest,
   type WhatsAppBridgeStatus,
 } from './services/whatsappBridgeService';
@@ -51,6 +52,7 @@ import {
   type WorkspaceSettings,
 } from './types/crm';
 import { cleanPhoneForWhatsApp, getFollowUpStatus, getTodayISO } from './utils/whatsapp';
+import { findDuplicateLead, mergeUniqueNotes } from './utils/leadDedupe';
 import { AuthGate } from './components/AuthGate';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LeadsView } from './components/LeadsView';
@@ -132,8 +134,27 @@ function CrmWorkspace({ user }: { user: User }) {
   const leadsRef = useRef<Lead[]>([]);
   leadsRef.current = leads;
   const syncingWaLeadsRef = useRef(false);
+  const lastKnownLeadsSyncKeyRef = useRef('');
 
   const uid = user.uid;
+
+  // Keep WhatsApp server bridge updated with all existing CRM leads so duplicate visiting cards are NEVER re-detected
+  useEffect(() => {
+    if (loadingData) return;
+    const payload = leads.map((l) => ({
+      phone: l.phone,
+      name: l.name,
+      firmName: l.firmName ?? '',
+      hasCard: l.visitingCardStatus === 'card_received',
+      notes: l.notes ?? '',
+    }));
+    const syncKey = JSON.stringify(payload);
+    if (syncKey === lastKnownLeadsSyncKeyRef.current) return;
+    lastKnownLeadsSyncKeyRef.current = syncKey;
+    void syncKnownLeadsToWhatsAppBridge(payload).catch(() => {
+      lastKnownLeadsSyncKeyRef.current = '';
+    });
+  }, [leads, loadingData]);
 
   useEffect(() => {
     document.title = settings.crmName || 'AdFlow WA CRM';
@@ -212,7 +233,8 @@ function CrmWorkspace({ user }: { user: User }) {
       if (status.pendingCapturedLeads.length > 0 && !syncingWaLeadsRef.current) {
         syncingWaLeadsRef.current = true;
         const ackIds: string[] = [];
-        const createdPhonesThisBatch = new Set<string>();
+        // Working list updated inside loop so even 2 identical cards in the SAME batch are never saved twice
+        const workingLeads: Lead[] = [...leadsRef.current];
         let savedCardsCount = 0;
         let lastSavedSummary = '';
         try {
@@ -223,14 +245,19 @@ function CrmWorkspace({ user }: { user: User }) {
               continue;
             }
 
-            const existing = leadsRef.current.find(
-              (l) => cleanPhoneForWhatsApp(l.phone) === targetDigits,
-            );
+            const duplicateMatch = findDuplicateLead(workingLeads, {
+              phone: item.phone,
+              altPhone: item.altPhone,
+              name: item.name,
+              firmName: item.firmName,
+            });
+            const existing = duplicateMatch?.lead;
 
             const cardNotesParts: string[] = [];
             if (item.kind === 'visiting_card') {
               cardNotesParts.push('Auto-captured from WhatsApp Visiting Card');
               if (item.cardSentDate) cardNotesParts.push(`Card Date: ${item.cardSentDate}`);
+              if (item.altPhone) cardNotesParts.push(`Alt Phone: ${item.altPhone}`);
               if (item.businessType) cardNotesParts.push(`Business: ${item.businessType}`);
               if (item.gstin) cardNotesParts.push(`GSTIN: ${item.gstin}`);
               if (item.email) cardNotesParts.push(`Email: ${item.email}`);
@@ -239,7 +266,15 @@ function CrmWorkspace({ user }: { user: User }) {
             const extraNotes = cardNotesParts.join(' | ');
 
             if (existing) {
+              // STRICT SINGLE-ENTRY RULE: If this party/number already has its Visiting Card saved in CRM, NEVER add or overwrite again!
+              if (existing.visitingCardStatus === 'card_received') {
+                ackIds.push(item.eventId);
+                continue;
+              }
+
+              // If it was previously only a text inquiry (no visiting card yet), upgrade that SINGLE existing lead in-place once
               if (item.kind === 'visiting_card') {
+                const updatedNotes = mergeUniqueNotes(existing.notes, extraNotes);
                 await updateLeadDetails(existing.id, {
                   name: item.name || existing.name,
                   firmName: item.firmName || existing.firmName,
@@ -254,16 +289,26 @@ function CrmWorkspace({ user }: { user: User }) {
                   dealValue: existing.dealValue,
                   nextFollowUp: existing.nextFollowUp,
                   lastMessage: item.lastMessage || existing.lastMessage,
-                  notes: [existing.notes, extraNotes].filter(Boolean).join('\n'),
+                  notes: updatedNotes,
                 });
+                // Mark as card_received in workingLeads so any 2nd card in this batch is skipped
+                const idx = workingLeads.findIndex((l) => l.id === existing.id);
+                if (idx >= 0) {
+                  workingLeads[idx] = {
+                    ...workingLeads[idx],
+                    name: item.name || existing.name,
+                    firmName: item.firmName || existing.firmName,
+                    visitingCardStatus: 'card_received',
+                    notes: updatedNotes,
+                  };
+                }
                 savedCardsCount += 1;
-                lastSavedSummary = `Visiting Card captured & updated lead: ${
+                lastSavedSummary = `Visiting Card saved into existing lead: ${
                   item.name || existing.name
                 }${item.firmName ? ` (${item.firmName})` : ''}`;
               }
-            } else if (!createdPhonesThisBatch.has(targetDigits)) {
-              createdPhonesThisBatch.add(targetDigits);
-              await createLead(uid, {
+            } else {
+              const newId = await createLead(uid, {
                 name: item.name || 'WhatsApp Client',
                 firmName: item.firmName || '',
                 phone: item.phone,
@@ -273,6 +318,27 @@ function CrmWorkspace({ user }: { user: User }) {
                   item.kind === 'visiting_card'
                     ? 'WhatsApp Visiting Card Auto-Capture'
                     : 'WhatsApp Web Live Inquiry',
+                visitingCardStatus: item.visitingCardStatus,
+                stage: 'new',
+                dealValue: 0,
+                nextFollowUp: getTodayISO(),
+                lastMessage: item.lastMessage,
+                notes: extraNotes,
+              });
+              workingLeads.push({
+                id: newId,
+                ownerId: uid,
+                name: item.name || 'WhatsApp Client',
+                firmName: item.firmName || '',
+                phone: item.phone,
+                city: item.city || '',
+                source: 'direct_whatsapp',
+                campaignId: '',
+                campaignName:
+                  item.kind === 'visiting_card'
+                    ? 'WhatsApp Visiting Card Auto-Capture'
+                    : 'WhatsApp Web Live Inquiry',
+                adName: '',
                 visitingCardStatus: item.visitingCardStatus,
                 stage: 'new',
                 dealValue: 0,
@@ -295,7 +361,7 @@ function CrmWorkspace({ user }: { user: User }) {
             await ackWhatsAppCapturedLeads(ackIds);
           }
           if (savedCardsCount > 1) {
-            notify(`Captured & saved ${savedCardsCount} Visiting Card leads into CRM!`);
+            notify(`Captured & saved ${savedCardsCount} unique Visiting Card leads into CRM!`);
           } else if (savedCardsCount === 1 && lastSavedSummary) {
             notify(lastSavedSummary);
           }
@@ -663,6 +729,7 @@ function CrmWorkspace({ user }: { user: User }) {
       {addModalOpen && (
         <QuickAddLeadModal
           uid={uid}
+          leads={leads}
           campaigns={campaigns}
           defaultFollowUpDays={settings.defaultFollowUpDays}
           onClose={() => setAddModalOpen(false)}

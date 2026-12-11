@@ -9,13 +9,17 @@ import {
   Browsers,
   DisconnectReason,
   downloadMediaMessage,
+  extractMessageContent,
   fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
   makeWASocket,
+  normalizeMessageContent,
   useMultiFileAuthState,
   type Contact,
+  type proto,
   type WASocket,
   type WAMessage,
+  type WAMessageKey,
 } from '@whiskeysockets/baileys';
 import {
   deleteWhatsAppSessionFromCloud,
@@ -46,6 +50,16 @@ export type VisitingCardExtractorFn = (params: {
   senderPhoneHint?: string;
 }) => Promise<VisitingCardExtraction>;
 
+export interface VisitingCardBatchItem {
+  imageBase64: string;
+  imageMimeType: string;
+  senderPhoneHint?: string;
+}
+
+export type VisitingCardBatchExtractorFn = (
+  items: VisitingCardBatchItem[],
+) => Promise<VisitingCardExtraction[]>;
+
 export interface WhatsAppActivityEvent {
   id: string;
   type:
@@ -69,6 +83,7 @@ export interface CapturedWhatsAppLead {
   name: string;
   firmName: string;
   phone: string;
+  altPhone?: string;
   city: string;
   address: string;
   email: string;
@@ -80,20 +95,37 @@ export interface CapturedWhatsAppLead {
   cardSentDate?: string;
 }
 
+export interface KnownCrmLeadSignature {
+  phone: string;
+  name: string;
+  firmName: string;
+  hasCard: boolean;
+  notes?: string;
+}
+
+interface NormalizedCardSignature {
+  phones: string[];
+  name: string;
+  firmName: string;
+}
+
 export interface BulkCardScanState {
   running: boolean;
+  fetchingOlderHistory: boolean;
   historySyncProgress: number;
   historySyncComplete: boolean;
   totalChatsSynced: number;
   totalImagesFound: number;
   imagesScanned: number;
   cardsCaptured: number;
+  duplicatesSkipped: number;
   skippedNonCards: number;
   errorsCount: number;
   currentContact: string;
   startedAt: string | null;
   finishedAt: string | null;
   lastMessage: string | null;
+  lastError: string | null;
 }
 
 export interface WhatsAppSessionPublicState {
@@ -117,6 +149,11 @@ export interface WhatsAppSessionPublicState {
 interface StoredContactMeta {
   name: string;
   phone: string;
+}
+
+interface OldestChatCursor {
+  key: WAMessageKey;
+  timestampMs: number;
 }
 
 interface InternalSession {
@@ -152,10 +189,16 @@ interface InternalSession {
   cloudSaveInFlight: boolean;
   cloudSaveDirty: boolean;
   lastSyncedFingerprint: string;
+  // Duplicate visiting card prevention state
+  knownCrmCards: NormalizedCardSignature[];
+  capturedCardSignatures: NormalizedCardSignature[];
+  capturedCardImageHashes: Set<string>;
   // History sync & bulk visiting card scan state
   lidToPhoneJid: Map<string, string>;
   contactsByJid: Map<string, StoredContactMeta>;
   syncedChatJids: Set<string>;
+  oldestMessageByChat: Map<string, OldestChatCursor>;
+  historyFetchOffset: number;
   candidateImageMessages: Map<string, WAMessage>;
   scannedImageIds: Set<string>;
   bulkScan: BulkCardScanState;
@@ -167,25 +210,162 @@ const DEFAULT_ASK_CARD_MSG =
   'Namaste {name} ji! Aapke WhatsApp message ke liye dhanyavaad. Kripya apna Visiting Card yahan photo bhej dijiye taaki hum aapki firm aur contact details save karke aapko best rate share kar sakein.';
 
 const ASK_COOLDOWN_MS = 12 * 60 * 60 * 1000; // 12 hours per contact
-const MAX_STORED_IMAGE_CANDIDATES = 600;
+const MAX_STORED_IMAGE_CANDIDATES = 3000;
 const silentLogger = pino({ level: 'silent' });
 const sessions = new Map<string, InternalSession>();
+
+const GENERIC_SERVER_NAMES = new Set([
+  'whatsapp client',
+  'whatsapp lead',
+  'whatsapp user',
+  'unknown',
+  'unknown client',
+  'customer',
+  'client',
+  'sir',
+  'madam',
+  'sir madam',
+  'user',
+  'na',
+  'n a',
+]);
+
+function normalizeServerPhoneKey(rawPhone?: string | null): string {
+  if (!rawPhone) return '';
+  const digits = rawPhone.replace(/\D/g, '').replace(/^0+/, '');
+  if (digits.length < 6) return '';
+  return digits.length >= 10 ? digits.slice(-10) : digits;
+}
+
+function extractServerPhoneKeys(text?: string | null): string[] {
+  if (!text) return [];
+  const matches = text.match(/(?:\+?\d[\d\s\-()]{8,16}\d)/g);
+  if (!matches) return [];
+  const keys = new Set<string>();
+  for (const m of matches) {
+    const k = normalizeServerPhoneKey(m);
+    if (k.length >= 8) keys.add(k);
+  }
+  return Array.from(keys);
+}
+
+function normalizeServerIdentityText(raw?: string | null): string {
+  if (!raw) return '';
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9\u0900-\u097f\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned || GENERIC_SERVER_NAMES.has(cleaned)) return '';
+  return cleaned;
+}
+
+function signatureMatchesCandidate(
+  sig: NormalizedCardSignature,
+  candPhones: Set<string>,
+  candName: string,
+  candFirm: string,
+): boolean {
+  if (candPhones.size > 0 && sig.phones.some((p) => candPhones.has(p))) {
+    return true;
+  }
+  if (candName && candFirm && sig.name && sig.firmName && candName === sig.name && candFirm === sig.firmName) {
+    return true;
+  }
+  if (
+    candName &&
+    candName.length >= 4 &&
+    sig.name &&
+    candName === sig.name &&
+    (!candFirm || !sig.firmName || candFirm === sig.firmName)
+  ) {
+    return true;
+  }
+  if (
+    candFirm &&
+    candFirm.length >= 4 &&
+    sig.firmName &&
+    candFirm === sig.firmName &&
+    (!candName || !sig.name || candName === sig.name)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isDuplicateVisitingCard(
+  s: InternalSession,
+  candidate: {
+    phone?: string;
+    altPhone?: string;
+    name?: string;
+    firmName?: string;
+  },
+): boolean {
+  const candPhones = new Set<string>();
+  const p1 = normalizeServerPhoneKey(candidate.phone);
+  const p2 = normalizeServerPhoneKey(candidate.altPhone);
+  if (p1) candPhones.add(p1);
+  if (p2) candPhones.add(p2);
+
+  const candName = normalizeServerIdentityText(candidate.name);
+  const candFirm = normalizeServerIdentityText(candidate.firmName);
+
+  for (const sig of s.capturedCardSignatures) {
+    if (signatureMatchesCandidate(sig, candPhones, candName, candFirm)) {
+      return true;
+    }
+  }
+  for (const sig of s.knownCrmCards) {
+    if (signatureMatchesCandidate(sig, candPhones, candName, candFirm)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function recordCapturedCardSignature(
+  s: InternalSession,
+  data: { phone?: string; altPhone?: string; name?: string; firmName?: string },
+): void {
+  const phones = new Set<string>();
+  const p1 = normalizeServerPhoneKey(data.phone);
+  const p2 = normalizeServerPhoneKey(data.altPhone);
+  if (p1) phones.add(p1);
+  if (p2) phones.add(p2);
+
+  const name = normalizeServerIdentityText(data.name);
+  const firmName = normalizeServerIdentityText(data.firmName);
+  if (phones.size === 0 && !name && !firmName) return;
+
+  s.capturedCardSignatures.push({
+    phones: Array.from(phones),
+    name,
+    firmName,
+  });
+  if (s.capturedCardSignatures.length > 1500) {
+    s.capturedCardSignatures = s.capturedCardSignatures.slice(-1500);
+  }
+}
 
 function createEmptyBulkScanState(): BulkCardScanState {
   return {
     running: false,
+    fetchingOlderHistory: false,
     historySyncProgress: 0,
     historySyncComplete: false,
     totalChatsSynced: 0,
     totalImagesFound: 0,
     imagesScanned: 0,
     cardsCaptured: 0,
+    duplicatesSkipped: 0,
     skippedNonCards: 0,
     errorsCount: 0,
     currentContact: '',
     startedAt: null,
     finishedAt: null,
     lastMessage: null,
+    lastError: null,
   };
 }
 
@@ -256,24 +436,84 @@ function formatIndianDate(ms: number): string {
   });
 }
 
+function isGroupJid(jid: string | null | undefined): boolean {
+  return Boolean(jid && jid.endsWith('@g.us'));
+}
+
+function isScannableChatJid(jid: string | null | undefined): jid is string {
+  if (!jid) return false;
+  if (
+    jid === 'status@broadcast' ||
+    jid.endsWith('@newsletter') ||
+    jid.endsWith('@broadcast')
+  ) {
+    return false;
+  }
+  return jid.endsWith('@s.whatsapp.net') || jid.endsWith('@lid') || jid.endsWith('@g.us');
+}
+
+function unwrapMessageContent(rawMsg: proto.IMessage | null | undefined): proto.IMessage | null {
+  if (!rawMsg) return null;
+  let current: proto.IMessage | null | undefined =
+    normalizeMessageContent(rawMsg) ?? extractMessageContent(rawMsg) ?? rawMsg;
+
+  for (let depth = 0; depth < 6 && current; depth += 1) {
+    if (current.ephemeralMessage?.message) {
+      current = current.ephemeralMessage.message;
+    } else if (current.viewOnceMessage?.message) {
+      current = current.viewOnceMessage.message;
+    } else if (current.viewOnceMessageV2?.message) {
+      current = current.viewOnceMessageV2.message;
+    } else if (current.viewOnceMessageV2Extension?.message) {
+      current = current.viewOnceMessageV2Extension.message;
+    } else if (current.documentWithCaptionMessage?.message) {
+      current = current.documentWithCaptionMessage.message;
+    } else if (current.editedMessage?.message) {
+      current = current.editedMessage.message;
+    } else if (current.associatedChildMessage?.message) {
+      current = current.associatedChildMessage.message;
+    } else if (current.deviceSentMessage?.message) {
+      current = current.deviceSentMessage.message;
+    } else {
+      break;
+    }
+  }
+  return current ?? null;
+}
+
+function normalizeImageMime(mimeRaw: string, fileNameRaw?: string | null): string | null {
+  const mime = (mimeRaw || '').toLowerCase().split(';')[0].trim();
+  if (mime === 'image/jpeg' || mime === 'image/jpg' || mime === 'image/pjpeg') {
+    return 'image/jpeg';
+  }
+  if (mime === 'image/png') return 'image/png';
+  if (mime === 'image/webp') return 'image/webp';
+  if (mime.startsWith('image/')) return 'image/jpeg';
+
+  const fileName = (fileNameRaw || '').toLowerCase().trim();
+  if (fileName.endsWith('.jpg') || fileName.endsWith('.jpeg')) return 'image/jpeg';
+  if (fileName.endsWith('.png')) return 'image/png';
+  if (fileName.endsWith('.webp')) return 'image/webp';
+  return null;
+}
+
 function getSupportedImageMime(msg: WAMessage): string | null {
-  const m = msg.message;
+  const m = unwrapMessageContent(msg.message);
   if (!m) return null;
   if (m.imageMessage) {
-    const mime = m.imageMessage.mimetype || 'image/jpeg';
-    return ['image/jpeg', 'image/png', 'image/webp'].includes(mime) ? mime : 'image/jpeg';
+    return normalizeImageMime(m.imageMessage.mimetype || 'image/jpeg') || 'image/jpeg';
   }
   if (m.documentMessage) {
-    const mime = m.documentMessage.mimetype || '';
-    if (['image/jpeg', 'image/png', 'image/webp'].includes(mime)) {
-      return mime;
-    }
+    return normalizeImageMime(
+      m.documentMessage.mimetype || '',
+      m.documentMessage.fileName,
+    );
   }
   return null;
 }
 
 function extractTextFromMessage(msg: WAMessage): string {
-  const m = msg.message;
+  const m = unwrapMessageContent(msg.message);
   if (!m) return '';
   if (typeof m.conversation === 'string') return m.conversation.trim();
   if (typeof m.extendedTextMessage?.text === 'string') return m.extendedTextMessage.text.trim();
@@ -372,7 +612,7 @@ function resolveSenderFromMessage(
 
 function indexMessageForHistory(s: InternalSession, msg: WAMessage): void {
   const jid = msg.key?.remoteJid;
-  if (!isDirectUserJid(jid)) return;
+  if (!isScannableChatJid(jid)) return;
 
   const keyWithAlt = msg.key as { remoteJidAlt?: string };
   if (jid.endsWith('@lid') && keyWithAlt.remoteJidAlt?.endsWith('@s.whatsapp.net')) {
@@ -381,15 +621,28 @@ function indexMessageForHistory(s: InternalSession, msg: WAMessage): void {
 
   const chatKey =
     jid.endsWith('@lid') && s.lidToPhoneJid.has(jid) ? s.lidToPhoneJid.get(jid)! : jid;
-  s.syncedChatJids.add(chatKey);
+  if (!isGroupJid(jid)) {
+    s.syncedChatJids.add(chatKey);
+  }
 
-  // Only index images sent by the client (not our own outgoing photos)
-  if (msg.key.fromMe) return;
+  // Track oldest message per chat so user can trigger on-demand older history sync via fetchMessageHistory
+  const tsMs = getMessageTimestampMs(msg);
+  if (msg.key?.id && tsMs > 0) {
+    const prevOldest = s.oldestMessageByChat.get(jid);
+    if (!prevOldest || tsMs < prevOldest.timestampMs) {
+      s.oldestMessageByChat.set(jid, {
+        key: msg.key,
+        timestampMs: tsMs,
+      });
+    }
+  }
+
+  // Index ALL scannable image messages (incoming direct chats, self-chat / forwarded cards, AND group cards, including wrapped ephemeral/document/viewOnce images!)
   const mime = getSupportedImageMime(msg);
   if (!mime) return;
 
   const msgId =
-    msg.key.id || `${jid}_${getMessageTimestampMs(msg)}_${Math.random().toString(36).slice(2, 6)}`;
+    msg.key.id || `${jid}_${tsMs}_${Math.random().toString(36).slice(2, 6)}`;
   if (!s.candidateImageMessages.has(msgId)) {
     s.candidateImageMessages.set(msgId, msg);
     if (s.candidateImageMessages.size > MAX_STORED_IMAGE_CANDIDATES) {
@@ -404,7 +657,9 @@ function indexMessageForHistory(s: InternalSession, msg: WAMessage): void {
 
 function syncBulkScanCounters(s: InternalSession): void {
   s.bulkScan.totalChatsSynced = s.syncedChatJids.size;
-  s.bulkScan.totalImagesFound = s.candidateImageMessages.size;
+  if (!s.bulkScan.running) {
+    s.bulkScan.totalImagesFound = s.candidateImageMessages.size;
+  }
 }
 
 function getOrCreateSession(userId: string): InternalSession {
@@ -444,9 +699,14 @@ function getOrCreateSession(userId: string): InternalSession {
     cloudSaveInFlight: false,
     cloudSaveDirty: false,
     lastSyncedFingerprint: '',
+    knownCrmCards: [],
+    capturedCardSignatures: [],
+    capturedCardImageHashes: new Set(),
     lidToPhoneJid: new Map(),
     contactsByJid: new Map(),
     syncedChatJids: new Set(),
+    oldestMessageByChat: new Map(),
+    historyFetchOffset: 0,
     candidateImageMessages: new Map(),
     scannedImageIds: new Set(),
     bulkScan: createEmptyBulkScanState(),
@@ -676,6 +936,48 @@ export function acknowledgeCapturedLeads(userId: string, eventIds: string[]): vo
   s.pendingCapturedLeads = s.pendingCapturedLeads.filter((item) => !idSet.has(item.eventId));
 }
 
+/**
+ * Syncs existing CRM leads into the WhatsApp bridge's deduplication index so
+ * any visiting card whose phone, party name, or firm name is ALREADY saved in CRM
+ * will NEVER be detected or captured a second time.
+ */
+export function syncKnownCrmLeads(userId: string, leads: KnownCrmLeadSignature[]): void {
+  const s = getOrCreateSession(userId);
+  const nextKnown: NormalizedCardSignature[] = [];
+
+  for (const item of leads.slice(0, 2000)) {
+    const phones = new Set<string>();
+    const mainPhone = normalizeServerPhoneKey(item.phone);
+    if (mainPhone) phones.add(mainPhone);
+    if (item.notes) {
+      for (const notePhone of extractServerPhoneKeys(item.notes)) {
+        phones.add(notePhone);
+      }
+    }
+
+    const name = normalizeServerIdentityText(item.name);
+    const firmName = normalizeServerIdentityText(item.firmName);
+
+    // Block re-detecting any lead that already has its Visiting Card saved OR already has firm details saved
+    if (item.hasCard || Boolean(firmName)) {
+      if (phones.size > 0 || name || firmName) {
+        nextKnown.push({
+          phones: Array.from(phones),
+          name,
+          firmName,
+        });
+      }
+    }
+
+    // Mark JID as card-received so auto-reply won't ask for their visiting card again
+    if (item.hasCard && mainPhone.length === 10) {
+      s.cardReceivedJids.add(`91${mainPhone}@s.whatsapp.net`);
+    }
+  }
+
+  s.knownCrmCards = nextKnown;
+}
+
 export async function sendDirectWhatsAppMessage(
   userId: string,
   rawPhone: string,
@@ -746,10 +1048,200 @@ export function stopWhatsAppBulkScan(userId: string): WhatsAppSessionPublicState
   return getWhatsAppStatus(userId);
 }
 
+export async function fetchOlderWhatsAppHistory(
+  userId: string,
+): Promise<WhatsAppSessionPublicState> {
+  const s = getOrCreateSession(userId);
+  if (!s.socket || s.status !== 'connected') {
+    throw new Error('WhatsApp Web is not connected.');
+  }
+  if (s.bulkScan.fetchingOlderHistory) {
+    return getWhatsAppStatus(userId);
+  }
+
+  const chatEntries = Array.from(s.oldestMessageByChat.entries());
+  if (chatEntries.length === 0) {
+    s.bulkScan.lastMessage =
+      'Abhi tak WhatsApp chats sync nahi hue hain. Agar session purana hai toh 10 second wait karein ya Link Different Number se full history sync karein.';
+    return getWhatsAppStatus(userId);
+  }
+
+  s.bulkScan.fetchingOlderHistory = true;
+  s.bulkScan.lastError = null;
+  const beforeCount = s.candidateImageMessages.size;
+  const batchSize = 35;
+  const startIdx = s.historyFetchOffset % chatEntries.length;
+  const batch: Array<[string, OldestChatCursor]> = [];
+  for (let i = 0; i < Math.min(batchSize, chatEntries.length); i += 1) {
+    batch.push(chatEntries[(startIdx + i) % chatEntries.length]);
+  }
+  s.historyFetchOffset = (startIdx + batch.length) % Math.max(1, chatEntries.length);
+
+  s.bulkScan.lastMessage = `Phone se ${batch.length} chats ki purani WhatsApp history load ho rahi hai...`;
+
+  const sock = s.socket;
+  void (async () => {
+    let requested = 0;
+    try {
+      for (const [, oldest] of batch) {
+        if (!s.socket || s.status !== 'connected') break;
+        try {
+          await sock.fetchMessageHistory(50, oldest.key, oldest.timestampMs);
+          requested += 1;
+        } catch {
+          // ignore per-chat history fetch errors
+        }
+        await new Promise((resolve) => setTimeout(resolve, 140));
+      }
+      // Give WhatsApp a few seconds to stream back the ON_DEMAND history responses
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+    } finally {
+      s.bulkScan.fetchingOlderHistory = false;
+      syncBulkScanCounters(s);
+      const added = Math.max(0, s.candidateImageMessages.size - beforeCount);
+      s.bulkScan.lastMessage =
+        added > 0
+          ? `${requested} chats ki purani history load hui — ${added} nayi chat photos mili (Total ${s.candidateImageMessages.size} photos ready for scan)!`
+          : `${requested} chats ki purani history check ho gayi (Total ${s.candidateImageMessages.size} photos). Aur purani chats ke liye dobara "Load Older Chats" dabayein.`;
+    }
+  })();
+
+  return getWhatsAppStatus(userId);
+}
+
+async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out`)), ms);
+  });
+  try {
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function downloadImageBufferWithRetry(
+  sock: WASocket,
+  msg: WAMessage,
+): Promise<Buffer | null> {
+  const unwrapped = unwrapMessageContent(msg.message);
+  if (!unwrapped) return null;
+  const normalizedMsg: WAMessage = {
+    ...msg,
+    message: unwrapped,
+  };
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const buffer = (await withTimeout(
+        downloadMediaMessage(
+          normalizedMsg,
+          'buffer',
+          {},
+          {
+            logger: silentLogger,
+            reuploadRequest: sock.updateMediaMessage,
+          },
+        ) as Promise<Buffer>,
+        15000,
+        'Media download',
+      )) as Buffer;
+
+      if (buffer && buffer.length > 0 && buffer.length <= 16 * 1024 * 1024) {
+        return buffer;
+      }
+      return null;
+    } catch (err) {
+      if (attempt === 0) {
+        try {
+          await withTimeout(sock.updateMediaMessage(normalizedMsg), 8000, 'Media reupload');
+        } catch {
+          // ignore reupload error and try once more
+        }
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        continue;
+      }
+      throw err;
+    }
+  }
+  return null;
+}
+
+function parseRateLimitError(raw: string): {
+  isRateLimit: boolean;
+  isDailyQuota: boolean;
+  retryAfterSec: number;
+  friendlyMessage: string;
+} {
+  const isRateLimit = /429|RESOURCE_EXHAUSTED|quota|rate.?limit/i.test(raw);
+  const isDailyQuota =
+    /GenerateRequestsPerDay|PerDay|daily.*quota|limit:\s*0\b/i.test(raw);
+
+  let retryAfterSec = 35;
+  const retryMatch =
+    raw.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i) ||
+    raw.match(/retry in\s+(\d+(?:\.\d+)?)s/i);
+  if (retryMatch) {
+    const parsed = Math.ceil(Number(retryMatch[1]));
+    if (Number.isFinite(parsed) && parsed > 0) {
+      retryAfterSec = Math.min(Math.max(parsed + 2, 5), 65);
+    }
+  }
+
+  let friendlyMessage = raw.slice(0, 200);
+  if (/GEMINI_API_KEY|API_KEY_INVALID|PERMISSION_DENIED/i.test(raw)) {
+    friendlyMessage =
+      'Gemini API key invalid ya missing hai — Settings > Secrets mein apni API key check karein.';
+  } else if (isDailyQuota) {
+    friendlyMessage =
+      'Free Gemini API ki daily limit poori ho gayi hai. Ab tak scan hue saare cards CRM mein save hain! Daily limit badhane ke liye Settings > Secrets mein billing-enabled Gemini API key select karein, ya baad mein "Scan All Numbers for Cards" dabakar bachi hui photos yahin se resume karein.';
+  } else if (isRateLimit) {
+    friendlyMessage =
+      'Gemini API rate limit (429) hit hui hai. Ab tak scan hue cards safe hain — kuch der baad "Scan All Numbers for Cards" dabane par bachi hui photos automatically yahin se resume ho jayengi (ya Settings > Secrets mein paid API key lagayein).';
+  }
+
+  return { isRateLimit, isDailyQuota, retryAfterSec, friendlyMessage };
+}
+
+async function sleepWithAbortCheck(s: InternalSession, totalMs: number): Promise<boolean> {
+  const endAt = Date.now() + totalMs;
+  while (Date.now() < endAt) {
+    if (s.scanAbortRequested || !s.socket || s.status !== 'connected') {
+      return false;
+    }
+    const remaining = endAt - Date.now();
+    await new Promise((resolve) => setTimeout(resolve, Math.min(500, Math.max(50, remaining))));
+  }
+  return true;
+}
+
+async function extractVisitingCardWithRetry(
+  extractVisitingCard: VisitingCardExtractorFn,
+  params: { imageBase64: string; imageMimeType: string; senderPhoneHint?: string },
+): Promise<VisitingCardExtraction> {
+  try {
+    return await withTimeout(extractVisitingCard(params), 30000, 'AI card scan');
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    if (/429|RESOURCE_EXHAUSTED|503|timed out|ECONNRESET|fetch failed/i.test(raw)) {
+      const info = parseRateLimitError(raw);
+      if (info.isDailyQuota) throw err;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(info.retryAfterSec * 1000, 15000)));
+      return await withTimeout(extractVisitingCard(params), 30000, 'AI card scan retry');
+    }
+    throw err;
+  }
+}
+
 export function startWhatsAppHistoryCardScan(
   userId: string,
   extractVisitingCard: VisitingCardExtractorFn,
-  options?: { rescanAll?: boolean; maxImages?: number },
+  options?: {
+    rescanAll?: boolean;
+    maxImages?: number;
+    extractBatch?: VisitingCardBatchExtractorFn;
+  },
 ): WhatsAppSessionPublicState {
   const s = getOrCreateSession(userId);
   if (!s.socket || s.status !== 'connected') {
@@ -761,7 +1253,7 @@ export function startWhatsAppHistoryCardScan(
   }
 
   const rescanAll = Boolean(options?.rescanAll);
-  const maxImages = Math.min(Math.max(Number(options?.maxImages) || 120, 10), 400);
+  const maxImages = Math.min(Math.max(Number(options?.maxImages) || 2500, 10), MAX_STORED_IMAGE_CANDIDATES);
 
   if (rescanAll) {
     s.scannedImageIds.clear();
@@ -777,8 +1269,8 @@ export function startWhatsAppHistoryCardScan(
   if (candidates.length === 0) {
     s.bulkScan.lastMessage =
       s.candidateImageMessages.size === 0
-        ? 'Abhi tak koi chat photo sync nahi hui hai. Agar aapne pehle QR scan kiya tha, toh "Fresh Full-History QR" se ek baar reconnect karein taaki saari purani chats sync ho jayein.'
-        : 'All synced WhatsApp photos have already been scanned! Click "Re-scan All" to scan again.';
+        ? 'Abhi tak koi chat photo sync nahi hui hai. "Load Older Chats" par click karein ya kuch seconds wait karein.'
+        : 'All synced WhatsApp photos have already been scanned! Click "Re-scan All" or "Load Older Chats" to pull older photos.';
     return getWhatsAppStatus(userId);
   }
 
@@ -790,31 +1282,47 @@ export function startWhatsAppHistoryCardScan(
     totalImagesFound: candidates.length,
     imagesScanned: 0,
     cardsCaptured: 0,
+    duplicatesSkipped: 0,
     skippedNonCards: 0,
     errorsCount: 0,
-    currentContact: 'Starting scan...',
+    currentContact: 'Preparing smart batch scan...',
     startedAt: new Date().toISOString(),
     finishedAt: null,
-    lastMessage: `Scanning ${candidates.length} photos across ${s.syncedChatJids.size} WhatsApp numbers for Visiting Cards...`,
+    lastMessage: `Scanning ${candidates.length} photos in smart 6-photo batches across ${s.syncedChatJids.size} WhatsApp numbers...`,
+    lastError: null,
   };
 
   pushEvent(s, {
     type: 'bulk_scan',
     senderName: 'Bulk Card Scanner',
     senderPhone: s.phoneNumber,
-    summary: `Started scanning ${candidates.length} WhatsApp photos across ${s.syncedChatJids.size} mobile numbers.`,
+    summary: `Started smart batch scan of ${candidates.length} WhatsApp photos across ${s.syncedChatJids.size} chats.`,
   });
 
   // Run asynchronously so API responds immediately with live progress state
-  void runBulkCardScanWorker(s, candidates, extractVisitingCard);
+  void runBulkCardScanWorker(s, candidates, extractVisitingCard, options?.extractBatch);
 
   return getWhatsAppStatus(userId);
+}
+
+interface PreparedBatchCandidate {
+  msgId: string;
+  msg: WAMessage;
+  jid: string;
+  fromMe: boolean;
+  inGroup: boolean;
+  chatKey: string;
+  senderPhone: string;
+  senderName: string;
+  imageHash: string;
+  item: VisitingCardBatchItem;
 }
 
 async function runBulkCardScanWorker(
   s: InternalSession,
   candidates: [string, WAMessage][],
   extractVisitingCard: VisitingCardExtractorFn,
+  extractBatch?: VisitingCardBatchExtractorFn,
 ): Promise<void> {
   const sock = s.socket;
   if (!sock) {
@@ -823,120 +1331,339 @@ async function runBulkCardScanWorker(
     return;
   }
 
-  // Track which contacts already yielded a visiting card in THIS scan run
-  const capturedChatsThisRun = new Set<string>();
+  const MAX_BATCH_IMAGES = 6;
+  const MAX_BATCH_BYTES = 7 * 1024 * 1024;
+  const PACE_BETWEEN_BATCHES_MS = 4200;
+
+  const saveExtractedResult = (
+    entry: PreparedBatchCandidate,
+    extracted: VisitingCardExtraction,
+  ): void => {
+    const { msgId, msg, jid, fromMe, inGroup, chatKey, senderPhone, senderName, imageHash } = entry;
+    s.scannedImageIds.add(msgId);
+    s.bulkScan.imagesScanned += 1;
+
+    const hasCardInfo =
+      extracted.isVisitingCard &&
+      (Boolean(extracted.firmName?.trim()) ||
+        Boolean(extracted.name?.trim()) ||
+        Boolean(extracted.phone?.trim()));
+
+    if (!hasCardInfo) {
+      s.bulkScan.skippedNonCards += 1;
+      return;
+    }
+
+    const finalName = (
+      extracted.name ||
+      extracted.firmName ||
+      (!fromMe && !inGroup ? senderName : '') ||
+      'WhatsApp Client'
+    ).trim();
+    const finalPhone = (
+      extracted.phone ||
+      extracted.altPhone ||
+      (!fromMe && !inGroup ? senderPhone : '')
+    ).trim();
+    const altPhone = (extracted.altPhone || '').trim();
+
+    // Strict single-entry rule: if this phone, altPhone, party name, or firm name is ALREADY in CRM, DO NOT add again!
+    if (
+      isDuplicateVisitingCard(s, {
+        phone: finalPhone,
+        altPhone,
+        name: finalName,
+        firmName: extracted.firmName || '',
+      })
+    ) {
+      s.capturedCardImageHashes.add(imageHash);
+      if (!fromMe && !inGroup) {
+        s.cardReceivedJids.add(chatKey);
+        if (jid) s.cardReceivedJids.add(jid);
+      }
+      s.bulkScan.duplicatesSkipped += 1;
+      return;
+    }
+
+    if (!fromMe && !inGroup) {
+      s.cardReceivedJids.add(chatKey);
+      if (jid) s.cardReceivedJids.add(jid);
+    }
+    s.capturedCardImageHashes.add(imageHash);
+
+    const sentMs = getMessageTimestampMs(msg);
+    const sentDateLabel = formatIndianDate(sentMs);
+
+    if (!finalPhone) {
+      s.bulkScan.skippedNonCards += 1;
+      return;
+    }
+
+    recordCapturedCardSignature(s, {
+      phone: finalPhone,
+      altPhone,
+      name: finalName,
+      firmName: extracted.firmName || '',
+    });
+
+    const captured: CapturedWhatsAppLead = {
+      eventId: `hist_card_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      kind: 'visiting_card',
+      name: finalName,
+      firmName: extracted.firmName || '',
+      phone: finalPhone,
+      altPhone,
+      city: extracted.city || '',
+      address: extracted.address || '',
+      email: extracted.email || '',
+      gstin: extracted.gstin || '',
+      businessType: extracted.businessType || '',
+      lastMessage: extracted.firmName
+        ? `Visiting Card (${sentDateLabel}) — ${extracted.firmName}`
+        : `Visiting Card received on ${sentDateLabel}`,
+      visitingCardStatus: 'card_received',
+      capturedAt: new Date(sentMs).toISOString(),
+      cardSentDate: sentDateLabel,
+    };
+
+    s.pendingCapturedLeads.push(captured);
+    if (s.pendingCapturedLeads.length > 1000) {
+      s.pendingCapturedLeads = s.pendingCapturedLeads.slice(-1000);
+    }
+
+    s.bulkScan.cardsCaptured += 1;
+
+    pushEvent(s, {
+      type: 'card_captured',
+      senderName: finalName,
+      senderPhone: finalPhone,
+      firmName: extracted.firmName || '',
+      summary: `History Scan: Visiting Card captured (${sentDateLabel}) — ${finalName}${
+        extracted.firmName ? ` · ${extracted.firmName}` : ''
+      }`,
+    });
+  };
+
+  let quotaPaused = false;
+  let cursor = 0;
 
   try {
-    for (const [msgId, msg] of candidates) {
-      if (s.scanAbortRequested || !s.socket || s.status !== 'connected') {
-        break;
-      }
+    while (cursor < candidates.length) {
+      if (s.scanAbortRequested || !s.socket || s.status !== 'connected') break;
 
-      const { chatKey, senderPhone, senderName } = resolveSenderFromMessage(s, msg);
-      s.bulkScan.currentContact = senderPhone || senderName;
+      // 1. Download a batch of up to 6 unique photos (staying within 7MB total payload)
+      const batch: PreparedBatchCandidate[] = [];
+      let batchBytes = 0;
 
-      // If we already captured a visiting card for this exact chat in this run, skip extra photos from same contact
-      if (capturedChatsThisRun.has(chatKey)) {
-        s.scannedImageIds.add(msgId);
-        s.bulkScan.imagesScanned += 1;
-        s.bulkScan.skippedNonCards += 1;
-        continue;
-      }
+      while (cursor < candidates.length && batch.length < MAX_BATCH_IMAGES) {
+        if (s.scanAbortRequested || !s.socket || s.status !== 'connected') break;
 
-      try {
-        const mime = getSupportedImageMime(msg) || 'image/jpeg';
-        const buffer = (await downloadMediaMessage(
-          msg,
-          'buffer',
-          {},
-          {
-            logger: silentLogger,
-            reuploadRequest: sock.updateMediaMessage,
-          },
-        )) as Buffer;
+        const [msgId, msg] = candidates[cursor];
+        cursor += 1;
 
-        if (!buffer || buffer.length === 0 || buffer.length > 5 * 1024 * 1024) {
-          s.scannedImageIds.add(msgId);
-          s.bulkScan.imagesScanned += 1;
-          s.bulkScan.skippedNonCards += 1;
-          continue;
-        }
+        const jid = msg.key.remoteJid || '';
+        const fromMe = Boolean(msg.key.fromMe);
+        const inGroup = isGroupJid(jid);
+        const { chatKey, senderPhone, senderName } = resolveSenderFromMessage(s, msg);
+        s.bulkScan.currentContact = inGroup
+          ? 'WhatsApp Group'
+          : fromMe
+            ? 'Saved / Sent Chat'
+            : senderPhone || senderName;
 
-        const extracted = await extractVisitingCard({
-          imageBase64: buffer.toString('base64'),
-          imageMimeType: mime,
-          senderPhoneHint: senderPhone,
-        });
+        try {
+          const mime = getSupportedImageMime(msg) || 'image/jpeg';
+          const buffer = await downloadImageBufferWithRetry(sock, msg);
 
-        s.scannedImageIds.add(msgId);
-        s.bulkScan.imagesScanned += 1;
-
-        const hasCardInfo =
-          extracted.isVisitingCard &&
-          (Boolean(extracted.firmName?.trim()) ||
-            Boolean(extracted.name?.trim()) ||
-            Boolean(extracted.phone?.trim()));
-
-        if (hasCardInfo) {
-          capturedChatsThisRun.add(chatKey);
-          s.cardReceivedJids.add(chatKey);
-          if (msg.key.remoteJid) s.cardReceivedJids.add(msg.key.remoteJid);
-
-          const finalName = (extracted.name || senderName || 'WhatsApp Client').trim();
-          const finalPhone = (extracted.phone || senderPhone).trim();
-          const sentMs = getMessageTimestampMs(msg);
-          const sentDateLabel = formatIndianDate(sentMs);
-
-          if (finalPhone) {
-            const captured: CapturedWhatsAppLead = {
-              eventId: `hist_card_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-              kind: 'visiting_card',
-              name: finalName,
-              firmName: extracted.firmName || '',
-              phone: finalPhone,
-              city: extracted.city || '',
-              address: extracted.address || '',
-              email: extracted.email || '',
-              gstin: extracted.gstin || '',
-              businessType: extracted.businessType || '',
-              lastMessage: extracted.firmName
-                ? `Visiting Card (${sentDateLabel}) — ${extracted.firmName}`
-                : `Visiting Card received on ${sentDateLabel}`,
-              visitingCardStatus: 'card_received',
-              capturedAt: new Date(sentMs).toISOString(),
-              cardSentDate: sentDateLabel,
-            };
-
-            s.pendingCapturedLeads.push(captured);
-            if (s.pendingCapturedLeads.length > 250) {
-              s.pendingCapturedLeads = s.pendingCapturedLeads.slice(-250);
-            }
-
-            s.bulkScan.cardsCaptured += 1;
-
-            pushEvent(s, {
-              type: 'card_captured',
-              senderName: finalName,
-              senderPhone: finalPhone,
-              firmName: extracted.firmName || '',
-              summary: `History Scan: Visiting Card captured (${sentDateLabel}) — ${finalName}${
-                extracted.firmName ? ` · ${extracted.firmName}` : ''
-              }`,
-            });
-          } else {
+          if (!buffer) {
+            s.scannedImageIds.add(msgId);
+            s.bulkScan.imagesScanned += 1;
             s.bulkScan.skippedNonCards += 1;
+            continue;
           }
-        } else {
-          s.bulkScan.skippedNonCards += 1;
+
+          // Zero-API check: exact same visiting card photo already captured -> skip immediately
+          const imageHash = crypto.createHash('sha256').update(buffer).digest('hex');
+          if (s.capturedCardImageHashes.has(imageHash)) {
+            s.scannedImageIds.add(msgId);
+            s.bulkScan.imagesScanned += 1;
+            s.bulkScan.duplicatesSkipped += 1;
+            continue;
+          }
+
+          // If adding this large image would exceed our safe batch byte cap and we already have items, put it back for next batch
+          if (batch.length > 0 && batchBytes + buffer.length > MAX_BATCH_BYTES) {
+            cursor -= 1;
+            break;
+          }
+
+          batchBytes += buffer.length;
+          batch.push({
+            msgId,
+            msg,
+            jid,
+            fromMe,
+            inGroup,
+            chatKey,
+            senderPhone,
+            senderName,
+            imageHash,
+            item: {
+              imageBase64: buffer.toString('base64'),
+              imageMimeType: mime,
+              senderPhoneHint: !fromMe && !inGroup ? senderPhone : undefined,
+            },
+          });
+        } catch (downloadErr) {
+          // Media download expired/failed -> count as error & continue to next photo
+          const dlMsg = downloadErr instanceof Error ? downloadErr.message : String(downloadErr);
+          s.bulkScan.imagesScanned += 1;
+          s.bulkScan.errorsCount += 1;
+          s.bulkScan.lastError = `Photo download failed: ${dlMsg.slice(0, 140)}`;
         }
-      } catch {
-        // Expired media or transient download error — continue to next photo
-        s.bulkScan.imagesScanned += 1;
-        s.bulkScan.errorsCount += 1;
       }
 
-      // Gentle throttle between Gemini Vision calls
-      await new Promise((resolve) => setTimeout(resolve, 350));
+      if (batch.length === 0) continue;
+      if (s.scanAbortRequested || !s.socket || s.status !== 'connected') break;
+
+      // 2. Scan the entire batch in ONE Gemini API call (with automatic RPM cooldown retries)
+      s.bulkScan.currentContact = `AI Batch (${batch.length} photos)`;
+      let results: VisitingCardExtraction[] | null = null;
+      let batchFatalError: string | null = null;
+
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (s.scanAbortRequested || !s.socket || s.status !== 'connected') break;
+        try {
+          if (extractBatch && batch.length > 1) {
+            results = await withTimeout(
+              extractBatch(batch.map((b) => b.item)),
+              45000,
+              'AI batch card scan',
+            );
+          } else {
+            const single = await withTimeout(
+              extractVisitingCard(batch[0].item),
+              30000,
+              'AI card scan',
+            );
+            results = [single];
+          }
+          s.bulkScan.lastError = null;
+          break;
+        } catch (err) {
+          const raw = err instanceof Error ? err.message : String(err);
+          const rateInfo = parseRateLimitError(raw);
+
+          // Missing/invalid key -> abort immediately
+          if (/GEMINI_API_KEY|API_KEY_INVALID|PERMISSION_DENIED/i.test(raw)) {
+            batchFatalError = rateInfo.friendlyMessage;
+            s.scanAbortRequested = true;
+            break;
+          }
+
+          // Daily quota hit (limit: 0 / PerDay) -> pause cleanly without wasting retries or marking photos failed
+          if (rateInfo.isDailyQuota) {
+            batchFatalError = rateInfo.friendlyMessage;
+            quotaPaused = true;
+            s.scanAbortRequested = true;
+            break;
+          }
+
+          // Per-minute RPM limit or transient 503 -> wait cooldown and automatically retry the same batch!
+          if (
+            (rateInfo.isRateLimit || /503|timed out|ECONNRESET|fetch failed/i.test(raw)) &&
+            attempt < 2
+          ) {
+            const waitSec = rateInfo.isRateLimit ? rateInfo.retryAfterSec : 6;
+            s.bulkScan.currentContact = `Rate limit pause — resuming in ${waitSec}s...`;
+            s.bulkScan.lastMessage = `AI rate limit cooldown (${waitSec}s) — bachi hui photos automatically resume hongi...`;
+            const keepGoing = await sleepWithAbortCheck(s, waitSec * 1000);
+            if (!keepGoing) break;
+            continue;
+          }
+
+          if (rateInfo.isRateLimit) {
+            batchFatalError = rateInfo.friendlyMessage;
+            quotaPaused = true;
+            s.scanAbortRequested = true;
+            break;
+          }
+
+          // Non-quota batch error (e.g. malformed single image in batch) -> fallback to scanning items individually if batch > 1
+          if (batch.length > 1 && attempt === 0) {
+            const fallbackResults: VisitingCardExtraction[] = [];
+            let fallbackQuotaHit = false;
+            for (const entry of batch) {
+              if (s.scanAbortRequested || !s.socket || s.status !== 'connected') break;
+              try {
+                const one = await withTimeout(
+                  extractVisitingCard(entry.item),
+                  30000,
+                  'AI single card scan',
+                );
+                fallbackResults.push(one);
+                await sleepWithAbortCheck(s, 1500);
+              } catch (singleErr) {
+                const sRaw = singleErr instanceof Error ? singleErr.message : String(singleErr);
+                const sInfo = parseRateLimitError(sRaw);
+                if (sInfo.isRateLimit || sInfo.isDailyQuota) {
+                  batchFatalError = sInfo.friendlyMessage;
+                  quotaPaused = true;
+                  fallbackQuotaHit = true;
+                  s.scanAbortRequested = true;
+                  break;
+                }
+                s.bulkScan.imagesScanned += 1;
+                s.bulkScan.errorsCount += 1;
+                s.bulkScan.lastError = sInfo.friendlyMessage;
+                fallbackResults.push({
+                  isVisitingCard: false,
+                  name: '',
+                  firmName: '',
+                  phone: '',
+                  altPhone: '',
+                  email: '',
+                  city: '',
+                  address: '',
+                  gstin: '',
+                  businessType: '',
+                  welcomeReply: '',
+                });
+              }
+            }
+            if (!fallbackQuotaHit && fallbackResults.length === batch.length) {
+              results = fallbackResults;
+              break;
+            }
+          }
+
+          batchFatalError = rateInfo.friendlyMessage;
+          break;
+        }
+      }
+
+      if (results && results.length > 0) {
+        for (let i = 0; i < batch.length; i += 1) {
+          const extracted = results[i];
+          if (extracted) {
+            saveExtractedResult(batch[i], extracted);
+          } else {
+            // Missing index in model response -> leave unscanned so next run can retry it
+            s.bulkScan.errorsCount += 1;
+          }
+        }
+      } else if (batchFatalError) {
+        s.bulkScan.lastError = batchFatalError;
+        if (!quotaPaused) {
+          s.bulkScan.errorsCount += batch.length;
+        }
+        if (s.scanAbortRequested) break;
+      }
+
+      // 3. Gentle pacing between batches to stay safely inside Gemini free-tier RPM limits
+      if (cursor < candidates.length && !s.scanAbortRequested) {
+        await sleepWithAbortCheck(s, PACE_BETWEEN_BATCHES_MS);
+      }
     }
   } finally {
     const aborted = s.scanAbortRequested;
@@ -944,9 +1671,22 @@ async function runBulkCardScanWorker(
     s.bulkScan.running = false;
     s.bulkScan.currentContact = '';
     s.bulkScan.finishedAt = new Date().toISOString();
-    s.bulkScan.lastMessage = aborted
-      ? `Scan stopped after checking ${s.bulkScan.imagesScanned} photos — ${s.bulkScan.cardsCaptured} Visiting Cards captured into CRM.`
-      : `Scan complete! Checked ${s.bulkScan.imagesScanned} photos across ${s.syncedChatJids.size} WhatsApp numbers — ${s.bulkScan.cardsCaptured} Visiting Cards captured & auto-saved into CRM.`;
+
+    if (quotaPaused) {
+      const remaining = Math.max(0, candidates.length - s.bulkScan.imagesScanned);
+      s.bulkScan.lastMessage = `Paused due to Gemini API quota: ${s.bulkScan.cardsCaptured} new Visiting Cards saved (${remaining} photos remaining — click "Scan All Numbers for Cards" later to resume automatically).`;
+    } else if (aborted && !s.bulkScan.lastError) {
+      s.bulkScan.lastMessage = `Scan stopped: ${s.bulkScan.cardsCaptured} new Visiting Cards saved (${s.bulkScan.imagesScanned}/${candidates.length} photos checked).`;
+    } else if (aborted && s.bulkScan.lastError) {
+      s.bulkScan.lastMessage = `Scan paused after ${s.bulkScan.imagesScanned}/${candidates.length} photos (${s.bulkScan.cardsCaptured} new Visiting Cards saved).`;
+    } else {
+      s.bulkScan.lastMessage = `Scan complete! ${s.bulkScan.cardsCaptured} new Visiting Cards saved${
+        s.bulkScan.duplicatesSkipped > 0
+          ? `, ${s.bulkScan.duplicatesSkipped} duplicates already in CRM skipped`
+          : ''
+      } (${s.bulkScan.imagesScanned} photos scanned, ${s.bulkScan.skippedNonCards} non-card photos skipped).`;
+    }
+    syncBulkScanCounters(s);
 
     pushEvent(s, {
       type: 'bulk_scan',
@@ -1008,6 +1748,8 @@ export async function disconnectWhatsApp(
   s.lidToPhoneJid.clear();
   s.contactsByJid.clear();
   s.syncedChatJids.clear();
+  s.oldestMessageByChat.clear();
+  s.historyFetchOffset = 0;
   s.candidateImageMessages.clear();
   s.scannedImageIds.clear();
   s.bulkScan = createEmptyBulkScanState();
@@ -1111,6 +1853,7 @@ async function startBaileysSocket(
       browser: Browsers.ubuntu('Chrome'),
       markOnlineOnConnect: false,
       syncFullHistory: true,
+      shouldSyncHistoryMessage: () => true,
       generateHighQualityLinkPreview: false,
     });
 
@@ -1359,18 +2102,17 @@ async function handleIncomingMessage(
     // CASE 1: Client sent an IMAGE (or image document) -> Scan as Visiting Card & Auto-Save New Lead
     const mimeType = getSupportedImageMime(msg);
     if (mimeType && s.autoCaptureCard) {
-      const buffer = (await downloadMediaMessage(
-        msg,
-        'buffer',
-        {},
-        {
-          logger: silentLogger,
-          reuploadRequest: sock.updateMediaMessage,
-        },
-      )) as Buffer;
+      const buffer = await downloadImageBufferWithRetry(sock, msg);
 
-      if (buffer && buffer.length > 0 && buffer.length <= 5 * 1024 * 1024) {
-        const extracted = await extractVisitingCard({
+      if (buffer && buffer.length > 0) {
+        // Block identical visiting card photo sent a 2nd time before even running OCR
+        const imageHash = crypto.createHash('sha256').update(buffer).digest('hex');
+        if (s.capturedCardImageHashes.has(imageHash)) {
+          if (msgId) s.scannedImageIds.add(msgId);
+          return;
+        }
+
+        const extracted = await extractVisitingCardWithRetry(extractVisitingCard, {
           imageBase64: buffer.toString('base64'),
           imageMimeType: mimeType,
           senderPhoneHint: senderPhone,
@@ -1379,15 +2121,39 @@ async function handleIncomingMessage(
         if (msgId) s.scannedImageIds.add(msgId);
 
         const hasCardInfo =
-          extracted.isVisitingCard ||
-          Boolean(extracted.firmName?.trim()) ||
-          Boolean(extracted.name?.trim());
+          extracted.isVisitingCard &&
+          (Boolean(extracted.firmName?.trim()) ||
+            Boolean(extracted.name?.trim()) ||
+            Boolean(extracted.phone?.trim()));
 
         if (hasCardInfo) {
           s.cardReceivedJids.add(jid);
           s.cardReceivedJids.add(chatKey);
           const finalName = (extracted.name || senderName).trim();
           const finalPhone = (extracted.phone || senderPhone).trim();
+          const altPhone = (extracted.altPhone || '').trim();
+
+          // If this Visiting Card (mobile number, alt phone, party name, or firm name) is ALREADY saved in CRM -> skip completely!
+          if (
+            isDuplicateVisitingCard(s, {
+              phone: finalPhone,
+              altPhone,
+              name: finalName,
+              firmName: extracted.firmName || '',
+            })
+          ) {
+            s.capturedCardImageHashes.add(imageHash);
+            return;
+          }
+
+          s.capturedCardImageHashes.add(imageHash);
+          recordCapturedCardSignature(s, {
+            phone: finalPhone,
+            altPhone,
+            name: finalName,
+            firmName: extracted.firmName || '',
+          });
+
           const sentMs = getMessageTimestampMs(msg);
           const sentDateLabel = formatIndianDate(sentMs);
 
@@ -1397,6 +2163,7 @@ async function handleIncomingMessage(
             name: finalName,
             firmName: extracted.firmName || '',
             phone: finalPhone,
+            altPhone,
             city: extracted.city || '',
             address: extracted.address || '',
             email: extracted.email || '',
@@ -1410,8 +2177,8 @@ async function handleIncomingMessage(
             cardSentDate: sentDateLabel,
           };
           s.pendingCapturedLeads.push(captured);
-          if (s.pendingCapturedLeads.length > 250) {
-            s.pendingCapturedLeads = s.pendingCapturedLeads.slice(-250);
+          if (s.pendingCapturedLeads.length > 1000) {
+            s.pendingCapturedLeads = s.pendingCapturedLeads.slice(-1000);
           }
 
           pushEvent(s, {

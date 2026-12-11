@@ -5,14 +5,17 @@ import {
   LEAD_STAGES,
   SOURCE_LABELS,
   type Campaign,
+  type Lead,
   type LeadSource,
   type LeadStage,
 } from '../types/crm';
 import { createLead } from '../services/crmService';
 import { addDaysISO, parseWhatsAppSnippet } from '../utils/whatsapp';
+import { findDuplicateLead } from '../utils/leadDedupe';
 
 interface Props {
   uid: string;
+  leads?: Lead[];
   campaigns: Campaign[];
   defaultFollowUpDays?: number;
   onClose: () => void;
@@ -21,6 +24,7 @@ interface Props {
 
 export function QuickAddLeadModal({
   uid,
+  leads = [],
   campaigns,
   defaultFollowUpDays = 0,
   onClose,
@@ -92,6 +96,17 @@ export function QuickAddLeadModal({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+
+    const dupMatch = findDuplicateLead(leads, { phone, name, firmName });
+    if (dupMatch) {
+      setError(
+        `Ye details pehle se CRM mein saved hain: "${dupMatch.lead.name}"${
+          dupMatch.lead.firmName ? ` (${dupMatch.lead.firmName})` : ''
+        } · ${dupMatch.lead.phone}. Duplicate entry add nahi hogi.`,
+      );
+      return;
+    }
+
     setSaving(true);
     try {
       await createLead(uid, {

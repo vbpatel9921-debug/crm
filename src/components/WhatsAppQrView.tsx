@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Building2,
   CheckCircle2,
   CreditCard,
+  History,
   Loader2,
   LogOut,
   MessageCircle,
@@ -18,6 +20,7 @@ import type { Lead } from '../types/crm';
 import {
   connectWhatsAppSession,
   disconnectWhatsAppSession,
+  fetchOlderWhatsAppHistory,
   saveWhatsAppAutomationSettings,
   sendDirectWhatsAppMsg,
   startBulkVisitingCardScan,
@@ -64,6 +67,7 @@ export function WhatsAppQrView({
   const [sendingQuick, setSendingQuick] = useState(false);
   const [startingScan, setStartingScan] = useState(false);
   const [stoppingScan, setStoppingScan] = useState(false);
+  const [loadingOlderHistory, setLoadingOlderHistory] = useState(false);
 
   useEffect(() => {
     if (waStatus && !settingsDirty) {
@@ -156,10 +160,10 @@ export function WhatsAppQrView({
     setStartingScan(true);
     setActionError(null);
     try {
-      const next = await startBulkVisitingCardScan({ rescanAll, maxImages: 200 });
+      const next = await startBulkVisitingCardScan({ rescanAll, maxImages: 2500 });
       onStatusUpdated(next);
       if (next.bulkScan.running) {
-        onNotify('Scanning all synced WhatsApp numbers for Visiting Cards...');
+        onNotify('Scanning all synced WhatsApp photos for Visiting Cards...');
       } else if (next.bulkScan.lastMessage) {
         onNotify(next.bulkScan.lastMessage);
       }
@@ -180,6 +184,24 @@ export function WhatsAppQrView({
       setActionError(err instanceof Error ? err.message : 'Unable to stop scan.');
     } finally {
       setStoppingScan(false);
+    }
+  };
+
+  const handleFetchOlderHistory = async () => {
+    setLoadingOlderHistory(true);
+    setActionError(null);
+    try {
+      const next = await fetchOlderWhatsAppHistory();
+      onStatusUpdated(next);
+      if (next.bulkScan.lastMessage) {
+        onNotify(next.bulkScan.lastMessage);
+      }
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Unable to load older WhatsApp chat history.',
+      );
+    } finally {
+      setLoadingOlderHistory(false);
     }
   };
 
@@ -434,17 +456,38 @@ export function WhatsAppQrView({
                       )}
                       {startingScan ? 'Starting...' : 'Scan All Numbers for Cards'}
                     </button>
-                    {status === 'connected' && (bulkScan?.imagesScanned ?? 0) > 0 && (
+                    {status === 'connected' && (
                       <button
                         type="button"
-                        disabled={startingScan}
-                        onClick={() => void handleStartBulkScan(true)}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
+                        disabled={
+                          loadingOlderHistory || Boolean(bulkScan?.fetchingOlderHistory)
+                        }
+                        onClick={() => void handleFetchOlderHistory()}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 disabled:opacity-60 cursor-pointer"
                       >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                        Re-scan All
+                        {loadingOlderHistory || bulkScan?.fetchingOlderHistory ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <History className="w-3.5 h-3.5" />
+                        )}
+                        {loadingOlderHistory || bulkScan?.fetchingOlderHistory
+                          ? 'Loading Older Chats...'
+                          : 'Load Older Chats'}
                       </button>
                     )}
+                    {status === 'connected' &&
+                      ((bulkScan?.imagesScanned ?? 0) > 0 ||
+                        (bulkScan?.totalImagesFound ?? 0) > 0) && (
+                        <button
+                          type="button"
+                          disabled={startingScan}
+                          onClick={() => void handleStartBulkScan(true)}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          Re-scan All
+                        </button>
+                      )}
                   </>
                 )}
               </div>
@@ -491,7 +534,13 @@ export function WhatsAppQrView({
                   className="w-full h-2 overflow-hidden rounded-full [&::-webkit-progress-bar]:bg-emerald-100 [&::-webkit-progress-value]:bg-emerald-600 [&::-moz-progress-bar]:bg-emerald-600"
                 />
                 <p className="text-[11px] text-emerald-800">
-                  {bulkScan.cardsCaptured} Visiting Cards captured &amp; auto-saved to CRM · {bulkScan.skippedNonCards} non-card photos skipped
+                  {bulkScan.cardsCaptured} new Visiting Cards saved to CRM
+                  {(bulkScan.duplicatesSkipped ?? 0) > 0
+                    ? ` · ${bulkScan.duplicatesSkipped} duplicate already in CRM skipped`
+                    : ''}
+                  {' · '}
+                  {bulkScan.skippedNonCards} non-card photos skipped
+                  {bulkScan.errorsCount > 0 ? ` · ${bulkScan.errorsCount} errors` : ''}
                 </p>
               </div>
             )}
@@ -500,6 +549,22 @@ export function WhatsAppQrView({
             {!bulkScan?.running && bulkScan?.lastMessage && (
               <div className="p-3 text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg">
                 {bulkScan.lastMessage}
+              </div>
+            )}
+
+            {/* Visible Scan Error Details (never fail silently) */}
+            {bulkScan && (bulkScan.lastError || bulkScan.errorsCount > 0) && (
+              <div className="p-3 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-semibold">
+                    {bulkScan.errorsCount > 0
+                      ? `${bulkScan.errorsCount} photo(s) scan error: `
+                      : 'Scan notice: '}
+                  </span>
+                  {bulkScan.lastError ||
+                    'Kuch purani WhatsApp photos phone par expired/unavailable thi. "Load Older Chats" ya "Re-scan All" try karein.'}
+                </div>
               </div>
             )}
 
