@@ -2,8 +2,13 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Building2,
   Check,
+  CheckCircle2,
+  Database,
+  Download,
+  FileJson,
   FileSpreadsheet,
   Image as ImageIcon,
+  Loader2,
   MessageCircle,
   Palette,
   Receipt,
@@ -19,16 +24,32 @@ import {
 } from '../types/crm';
 import { saveWorkspaceSettings } from '../services/crmService';
 import { saveWhatsAppAutomationSettings } from '../services/whatsappBridgeService';
+import {
+  exportFullCrmBackup,
+  exportLeadsToCsv,
+  importCrmBackup,
+  parseCrmBackupFile,
+  type CrmBackupPayload,
+  type ImportProgress,
+  type ImportSummary,
+} from '../services/backupService';
 import { getTodayISO, addDaysISO } from '../utils/whatsapp';
 import { InvoiceDocument } from './InvoiceDocument';
 
 interface Props {
   uid: string;
   settings: WorkspaceSettings;
+  dataCounts: {
+    leads: number;
+    campaigns: number;
+    invoices: number;
+    templates: number;
+    forms: number;
+  };
   onNotify: (msg: string) => void;
 }
 
-type SettingsSection = 'branding' | 'invoice' | 'whatsapp' | 'forms_leads';
+type SettingsSection = 'branding' | 'invoice' | 'whatsapp' | 'forms_leads' | 'backup';
 
 const TEMPLATE_OPTIONS: {
   id: InvoiceTemplateId;
@@ -107,7 +128,7 @@ function compressLogoImage(file: File, maxWidth = 360, maxHeight = 160): Promise
   });
 }
 
-export function SettingsView({ uid, settings, onNotify }: Props) {
+export function SettingsView({ uid, settings, dataCounts, onNotify }: Props) {
   const [section, setSection] = useState<SettingsSection>('branding');
 
   const [crmName, setCrmName] = useState(settings.crmName);
@@ -147,8 +168,21 @@ export function SettingsView({ uid, settings, onNotify }: Props) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Data Export & Import state
+  const [exportingJson, setExportingJson] = useState(false);
+  const [exportingCsv, setExportingCsv] = useState(false);
+  const [lastExportInfo, setLastExportInfo] = useState<string | null>(null);
+  const [pendingBackup, setPendingBackup] = useState<CrmBackupPayload | null>(null);
+  const [pendingBackupFileName, setPendingBackupFileName] = useState('');
+  const [restoreSettingsOnImport, setRestoreSettingsOnImport] = useState(true);
+  const [importingBackup, setImportingBackup] = useState(false);
+  const [importProgress, setImportProgress] = useState<ImportProgress | null>(null);
+  const [importSummary, setImportSummary] = useState<ImportSummary | null>(null);
+  const [backupError, setBackupError] = useState<string | null>(null);
+
   const crmLogoInputRef = useRef<HTMLInputElement | null>(null);
   const companyLogoInputRef = useRef<HTMLInputElement | null>(null);
+  const backupFileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setCrmName(settings.crmName);
@@ -247,6 +281,75 @@ export function SettingsView({ uid, settings, onNotify }: Props) {
     }
   };
 
+  const handleExportFullBackup = async () => {
+    setExportingJson(true);
+    setBackupError(null);
+    try {
+      const res = await exportFullCrmBackup(uid, settings);
+      const msg = `Backup downloaded (${res.filename}) — ${res.counts.leads} Leads, ${res.counts.campaigns} Campaigns, ${res.counts.invoices} Invoices, ${res.counts.templates} Templates, ${res.counts.leadForms} Ad Forms & Settings.`;
+      setLastExportInfo(msg);
+      onNotify(`Full CRM backup downloaded: ${res.filename}`);
+    } catch (err) {
+      setBackupError(err instanceof Error ? err.message : 'Unable to export CRM backup.');
+    } finally {
+      setExportingJson(false);
+    }
+  };
+
+  const handleExportLeadsCsv = async () => {
+    setExportingCsv(true);
+    setBackupError(null);
+    try {
+      const res = await exportLeadsToCsv(uid);
+      const msg = `Excel CSV downloaded (${res.filename}) — ${res.count} Leads exported.`;
+      setLastExportInfo(msg);
+      onNotify(`Exported ${res.count} leads to ${res.filename}`);
+    } catch (err) {
+      setBackupError(err instanceof Error ? err.message : 'Unable to export leads CSV.');
+    } finally {
+      setExportingCsv(false);
+    }
+  };
+
+  const handleSelectBackupFile = async (file: File) => {
+    setBackupError(null);
+    setImportSummary(null);
+    setImportProgress(null);
+    try {
+      const parsed = await parseCrmBackupFile(file);
+      setPendingBackup(parsed);
+      setPendingBackupFileName(file.name);
+      onNotify(`Backup file ready: ${parsed.leads.length} leads found.`);
+    } catch (err) {
+      setPendingBackup(null);
+      setPendingBackupFileName('');
+      setBackupError(err instanceof Error ? err.message : 'Unable to read backup file.');
+    }
+  };
+
+  const handleRunBackupImport = async () => {
+    if (!pendingBackup || importingBackup) return;
+    setImportingBackup(true);
+    setBackupError(null);
+    setImportSummary(null);
+    try {
+      const result = await importCrmBackup(uid, pendingBackup, {
+        restoreSettings: restoreSettingsOnImport,
+        onProgress: (prog) => setImportProgress(prog),
+      });
+      setImportSummary(result);
+      setPendingBackup(null);
+      setPendingBackupFileName('');
+      onNotify(
+        `Import complete! ${result.leadsImported} Leads, ${result.campaignsImported} Campaigns, ${result.invoicesImported} Invoices imported.`,
+      );
+    } catch (err) {
+      setBackupError(err instanceof Error ? err.message : 'Unable to import backup data.');
+    } finally {
+      setImportingBackup(false);
+    }
+  };
+
   const liveDraftSettings: WorkspaceSettings = {
     ownerId: uid,
     crmName,
@@ -306,6 +409,7 @@ export function SettingsView({ uid, settings, onNotify }: Props) {
             { id: 'invoice' as const, label: 'Invoice Template & Company Logo', icon: Receipt },
             { id: 'whatsapp' as const, label: 'WhatsApp & Visiting Card', icon: MessageCircle },
             { id: 'forms_leads' as const, label: 'FB Ad Forms & Leads', icon: FileSpreadsheet },
+            { id: 'backup' as const, label: 'Export & Import Data', icon: Database },
           ].map((tab) => {
             const Icon = tab.icon;
             const active = section === tab.id;
@@ -327,14 +431,16 @@ export function SettingsView({ uid, settings, onNotify }: Props) {
           })}
         </div>
 
-        <button
-          type="submit"
-          disabled={saving}
-          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 disabled:opacity-60 transition-colors cursor-pointer"
-        >
-          <Save className="w-4 h-4" />
-          {saving ? 'Saving Settings...' : 'Save All Settings'}
-        </button>
+        {section !== 'backup' && (
+          <button
+            type="submit"
+            disabled={saving}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 disabled:opacity-60 transition-colors cursor-pointer"
+          >
+            <Save className="w-4 h-4" />
+            {saving ? 'Saving Settings...' : 'Save All Settings'}
+          </button>
+        )}
       </div>
 
       {error && (
@@ -900,6 +1006,289 @@ export function SettingsView({ uid, settings, onNotify }: Props) {
               <option value={3}>In 3 Days (+3 Days)</option>
               <option value={7}>Next Week (+7 Days)</option>
             </select>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* SECTION 5: FULL DATA EXPORT (DOWNLOAD) & IMPORT (CROSS-PC)        */}
+      {/* ================================================================= */}
+      {section === 'backup' && (
+        <div className="space-y-5">
+          {backupError && (
+            <div className="p-3.5 text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg">
+              {backupError}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            {/* LEFT: EXPORT / DOWNLOAD DATA */}
+            <section className="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+              <div>
+                <h2 className="font-display text-base font-semibold text-slate-900 flex items-center gap-2">
+                  <Download className="w-4 h-4 text-emerald-700" />
+                  Export / Download CRM Data
+                </h2>
+                <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                  Apne poore CRM ka data (saare Leads, Visiting Cards, FB Campaigns, Invoices, Templates, Ad Forms aur Settings) ek hi backup file mein download karein. Is file ko kisi bhi doosre PC par import kiya ja sakta hai.
+                </p>
+              </div>
+
+              {/* Current Workspace Data Summary Strip */}
+              <div className="border border-slate-200 rounded-lg grid grid-cols-5 divide-x divide-slate-200 bg-slate-50/70">
+                {[
+                  { label: 'Leads', value: dataCounts.leads },
+                  { label: 'Campaigns', value: dataCounts.campaigns },
+                  { label: 'Invoices', value: dataCounts.invoices },
+                  { label: 'Templates', value: dataCounts.templates },
+                  { label: 'Ad Forms', value: dataCounts.forms },
+                ].map((stat) => (
+                  <div key={stat.label} className="p-3 text-center">
+                    <p className="font-mono-tabular text-base font-semibold text-slate-900">
+                      {stat.value}
+                    </p>
+                    <p className="text-[11px] text-slate-500 mt-0.5">{stat.label}</p>
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={exportingJson}
+                  onClick={() => void handleExportFullBackup()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs sm:text-sm font-semibold text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 disabled:opacity-60 transition-colors cursor-pointer"
+                >
+                  {exportingJson ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Download className="w-4 h-4" />
+                  )}
+                  {exportingJson ? 'Preparing Backup...' : 'Download Full Backup (.json)'}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={exportingCsv}
+                  onClick={() => void handleExportLeadsCsv()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs sm:text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-60 transition-colors cursor-pointer"
+                >
+                  {exportingCsv ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <FileSpreadsheet className="w-4 h-4 text-slate-500" />
+                  )}
+                  {exportingCsv ? 'Exporting CSV...' : 'Download Leads CSV (Excel)'}
+                </button>
+              </div>
+
+              {lastExportInfo && (
+                <div className="p-3 text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg flex items-start gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                  <span>{lastExportInfo}</span>
+                </div>
+              )}
+
+              <p className="text-[11px] text-slate-500 leading-relaxed pt-2 border-t border-slate-100">
+                Tip: Doosre PC mein data transfer karne ke liye <strong>Download Full Backup (.json)</strong> file save karein (pen drive, WhatsApp ya email se bhejein) aur naye PC par Settings → Export &amp; Import Data mein upload kar dein.
+              </p>
+            </section>
+
+            {/* RIGHT: IMPORT DATA ON ANOTHER PC */}
+            <section className="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+              <div>
+                <h2 className="font-display text-base font-semibold text-slate-900 flex items-center gap-2">
+                  <Upload className="w-4 h-4 text-blue-700" />
+                  Import Data (Restore Backup on This PC)
+                </h2>
+                <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                  Doosre PC se download ki hui <strong>.json</strong> backup file yahan select karein. Saare Leads, Visiting Cards, Campaigns, Invoices, Templates aur Settings seedha aapke CRM mein load ho jayenge — duplicate entries automatically skip hongi.
+                </p>
+              </div>
+
+              <input
+                ref={backupFileInputRef}
+                type="file"
+                accept=".json,application/json"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) void handleSelectBackupFile(file);
+                  e.target.value = '';
+                }}
+              />
+
+              {/* File Picker Trigger Box */}
+              <div className="border-2 border-dashed border-slate-200 rounded-xl p-5 bg-slate-50/60 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="flex items-start gap-3 min-w-0">
+                  <FileJson className="w-8 h-8 text-blue-700 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-slate-900 truncate">
+                      {pendingBackupFileName || 'Choose CRM Backup File (.json)'}
+                    </p>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      {pendingBackup
+                        ? `Exported from ${pendingBackup.sourceCrmName} on ${new Date(
+                            pendingBackup.exportedAt,
+                          ).toLocaleDateString('en-IN')}`
+                        : 'Select the .json file downloaded from Export / Download CRM Data.'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={importingBackup}
+                  onClick={() => backupFileInputRef.current?.click()}
+                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 disabled:opacity-60 shrink-0 cursor-pointer"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  {pendingBackup ? 'Change File' : 'Select Backup File'}
+                </button>
+              </div>
+
+              {/* Parsed Backup Preview & Confirm Import */}
+              {pendingBackup && (
+                <div className="border border-blue-200 bg-blue-50/50 rounded-xl p-4 space-y-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-semibold text-slate-900">
+                      Backup File Ready to Import
+                    </p>
+                    <span className="text-[11px] font-mono-tabular text-blue-700 font-semibold">
+                      {pendingBackup.leads.length} Leads found
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-5 gap-2 text-center bg-white border border-blue-100 rounded-lg p-2.5">
+                    <div>
+                      <p className="font-mono-tabular text-sm font-semibold text-slate-900">
+                        {pendingBackup.leads.length}
+                      </p>
+                      <p className="text-[10px] text-slate-500">Leads</p>
+                    </div>
+                    <div>
+                      <p className="font-mono-tabular text-sm font-semibold text-slate-900">
+                        {pendingBackup.campaigns.length}
+                      </p>
+                      <p className="text-[10px] text-slate-500">Campaigns</p>
+                    </div>
+                    <div>
+                      <p className="font-mono-tabular text-sm font-semibold text-slate-900">
+                        {pendingBackup.invoices.length}
+                      </p>
+                      <p className="text-[10px] text-slate-500">Invoices</p>
+                    </div>
+                    <div>
+                      <p className="font-mono-tabular text-sm font-semibold text-slate-900">
+                        {pendingBackup.templates.length}
+                      </p>
+                      <p className="text-[10px] text-slate-500">Templates</p>
+                    </div>
+                    <div>
+                      <p className="font-mono-tabular text-sm font-semibold text-slate-900">
+                        {pendingBackup.leadForms.length}
+                      </p>
+                      <p className="text-[10px] text-slate-500">Ad Forms</p>
+                    </div>
+                  </div>
+
+                  {pendingBackup.settings && (
+                    <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={restoreSettingsOnImport}
+                        onChange={(e) => setRestoreSettingsOnImport(e.target.checked)}
+                        className="mt-0.5 rounded border-slate-300 text-emerald-700 focus:ring-emerald-600"
+                      />
+                      <span>
+                        Also restore CRM Name, Logos, Company GST/Bank Profile &amp; WhatsApp Defaults
+                      </span>
+                    </label>
+                  )}
+
+                  {importingBackup && importProgress && (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px] font-medium text-blue-900">
+                        <span className="inline-flex items-center gap-1.5">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-700" />
+                          {importProgress.step}
+                        </span>
+                        <span className="font-mono-tabular">
+                          {Math.min(
+                            100,
+                            Math.round((importProgress.completed / importProgress.total) * 100),
+                          )}
+                          %
+                        </span>
+                      </div>
+                      <progress
+                        max={importProgress.total}
+                        value={importProgress.completed}
+                        className="w-full h-2 overflow-hidden rounded-full [&::-webkit-progress-bar]:bg-blue-100 [&::-webkit-progress-value]:bg-blue-600 [&::-moz-progress-bar]:bg-blue-600"
+                      />
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={importingBackup}
+                      onClick={() => void handleRunBackupImport()}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-60 cursor-pointer"
+                    >
+                      {importingBackup ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Upload className="w-3.5 h-3.5" />
+                      )}
+                      {importingBackup ? 'Importing Data...' : 'Import Backup Data Now'}
+                    </button>
+                    {!importingBackup && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPendingBackup(null);
+                          setPendingBackupFileName('');
+                        }}
+                        className="px-3 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Import Result Summary */}
+              {importSummary && (
+                <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl space-y-2 text-xs text-emerald-900">
+                  <div className="flex items-center gap-2 font-semibold">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                    <span>Data Import Complete!</span>
+                  </div>
+                  <p className="text-emerald-800 leading-relaxed">
+                    Imported <strong>{importSummary.leadsImported}</strong> Leads,{' '}
+                    <strong>{importSummary.campaignsImported}</strong> Campaigns,{' '}
+                    <strong>{importSummary.invoicesImported}</strong> Invoices,{' '}
+                    <strong>{importSummary.templatesImported}</strong> Templates, and{' '}
+                    <strong>{importSummary.formsImported}</strong> Ad Forms
+                    {importSummary.settingsRestored ? ' + CRM Settings restored' : ''}.
+                  </p>
+                  {importSummary.leadsSkipped +
+                    importSummary.campaignsSkipped +
+                    importSummary.invoicesSkipped +
+                    importSummary.templatesSkipped +
+                    importSummary.formsSkipped >
+                    0 && (
+                    <p className="text-[11px] text-emerald-700">
+                      Duplicates already present in CRM skipped:{' '}
+                      {importSummary.leadsSkipped} Leads, {importSummary.campaignsSkipped} Campaigns,{' '}
+                      {importSummary.invoicesSkipped} Invoices, {importSummary.templatesSkipped} Templates,{' '}
+                      {importSummary.formsSkipped} Ad Forms.
+                    </p>
+                  )}
+                </div>
+              )}
+            </section>
           </div>
         </div>
       )}

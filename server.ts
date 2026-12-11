@@ -531,7 +531,7 @@ If a field is not printed on the card, return an empty string "". Never hallucin
     const userId = req.userId!;
     const { eventIds } = (req.body ?? {}) as { eventIds?: unknown };
     const safeIds = Array.isArray(eventIds)
-      ? eventIds.filter((id): id is string => typeof id === 'string').slice(0, 100)
+      ? eventIds.filter((id): id is string => typeof id === 'string').slice(0, 500)
       : [];
     acknowledgeCapturedLeads(userId, safeIds);
     res.json({ ok: true });

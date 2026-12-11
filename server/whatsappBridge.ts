@@ -237,6 +237,48 @@ function normalizeServerPhoneKey(rawPhone?: string | null): string {
   return digits.length >= 10 ? digits.slice(-10) : digits;
 }
 
+/**
+ * Splits multi-number OCR strings like "+91 98250 11111 / 98250 22222" into a clean
+ * Firestore-safe primary phone (<= 24 chars, digits/+/-/spaces only) and optional alt phone.
+ */
+function splitAndCleanCardPhone(
+  rawPrimary?: string | null,
+  rawAlt?: string | null,
+): { primary: string; alt: string } {
+  const candidates: string[] = [];
+  for (const raw of [rawPrimary, rawAlt]) {
+    if (!raw) continue;
+    const parts = String(raw).split(/[/,;\n|]+/);
+    for (const part of parts) {
+      const cleaned = part.replace(/[^0-9+\-\s]/g, ' ').replace(/\s+/g, ' ').trim();
+      const digits = cleaned.replace(/\D/g, '');
+      if (digits.length >= 6) {
+        if (digits.length === 10) {
+          candidates.push(`+91 ${digits.slice(0, 5)} ${digits.slice(5)}`);
+        } else if (digits.length === 12 && digits.startsWith('91')) {
+          candidates.push(`+91 ${digits.slice(2, 7)} ${digits.slice(7)}`);
+        } else {
+          candidates.push(cleaned.slice(0, 24));
+        }
+      }
+    }
+  }
+
+  const unique: string[] = [];
+  const seenKeys = new Set<string>();
+  for (const c of candidates) {
+    const key = normalizeServerPhoneKey(c);
+    if (!key || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    unique.push(c.slice(0, 24));
+  }
+
+  return {
+    primary: unique[0] ?? '',
+    alt: unique[1] ?? '',
+  };
+}
+
 function extractServerPhoneKeys(text?: string | null): string[] {
   if (!text) return [];
   const matches = text.match(/(?:\+?\d[\d\s\-()]{8,16}\d)/g);
@@ -975,6 +1017,12 @@ export function syncKnownCrmLeads(userId: string, leads: KnownCrmLeadSignature[]
     }
   }
 
+  // If the user deleted leads from CRM (known count shrank), clear stale in-memory hashes so deleted leads can be re-captured if desired
+  if (nextKnown.length < s.knownCrmCards.length) {
+    s.capturedCardImageHashes.clear();
+    s.capturedCardSignatures = [];
+  }
+
   s.knownCrmCards = nextKnown;
 }
 
@@ -1127,7 +1175,7 @@ async function downloadImageBufferWithRetry(
 ): Promise<Buffer | null> {
   const unwrapped = unwrapMessageContent(msg.message);
   if (!unwrapped) return null;
-  const normalizedMsg: WAMessage = {
+  let currentMsg: WAMessage = {
     ...msg,
     message: unwrapped,
   };
@@ -1136,7 +1184,7 @@ async function downloadImageBufferWithRetry(
     try {
       const buffer = (await withTimeout(
         downloadMediaMessage(
-          normalizedMsg,
+          currentMsg,
           'buffer',
           {},
           {
@@ -1144,7 +1192,7 @@ async function downloadImageBufferWithRetry(
             reuploadRequest: sock.updateMediaMessage,
           },
         ) as Promise<Buffer>,
-        15000,
+        18000,
         'Media download',
       )) as Buffer;
 
@@ -1155,11 +1203,21 @@ async function downloadImageBufferWithRetry(
     } catch (err) {
       if (attempt === 0) {
         try {
-          await withTimeout(sock.updateMediaMessage(normalizedMsg), 8000, 'Media reupload');
+          // Ask the linked phone to re-upload the expired media and USE the refreshed WAMessage!
+          const refreshed = await withTimeout(
+            sock.updateMediaMessage(msg),
+            12000,
+            'Media reupload',
+          );
+          const refreshedContent = unwrapMessageContent(refreshed?.message) || unwrapped;
+          currentMsg = {
+            ...refreshed,
+            message: refreshedContent,
+          };
         } catch {
-          // ignore reupload error and try once more
+          // ignore reupload error and try once more with currentMsg
         }
-        await new Promise((resolve) => setTimeout(resolve, 400));
+        await new Promise((resolve) => setTimeout(resolve, 750));
         continue;
       }
       throw err;
@@ -1257,6 +1315,19 @@ export function startWhatsAppHistoryCardScan(
 
   if (rescanAll) {
     s.scannedImageIds.clear();
+    // Reset stale in-memory duplicate caches so deduplication uses ONLY live CRM leads + pending un-saved leads
+    s.capturedCardImageHashes.clear();
+    s.capturedCardSignatures = [];
+    for (const pending of s.pendingCapturedLeads) {
+      if (pending.kind === 'visiting_card') {
+        recordCapturedCardSignature(s, {
+          phone: pending.phone,
+          altPhone: pending.altPhone,
+          name: pending.name,
+          firmName: pending.firmName,
+        });
+      }
+    }
   }
 
   syncBulkScanCounters(s);
@@ -1360,12 +1431,25 @@ async function runBulkCardScanWorker(
       (!fromMe && !inGroup ? senderName : '') ||
       'WhatsApp Client'
     ).trim();
-    const finalPhone = (
-      extracted.phone ||
-      extracted.altPhone ||
-      (!fromMe && !inGroup ? senderPhone : '')
-    ).trim();
-    const altPhone = (extracted.altPhone || '').trim();
+    const cleanedPhones = splitAndCleanCardPhone(
+      extracted.phone || (!fromMe && !inGroup ? senderPhone : ''),
+      extracted.altPhone,
+    );
+    const finalPhone = cleanedPhones.primary;
+    const altPhone = cleanedPhones.alt;
+
+    // Skip the user's OWN business visiting card when they sent it out to customers (fromMe === true)
+    const ownPhoneKey = normalizeServerPhoneKey(s.phoneNumber);
+    const cardPhoneKey = normalizeServerPhoneKey(finalPhone);
+    const altPhoneKey = normalizeServerPhoneKey(altPhone);
+    if (
+      fromMe &&
+      ownPhoneKey &&
+      (cardPhoneKey === ownPhoneKey || (altPhoneKey && altPhoneKey === ownPhoneKey))
+    ) {
+      s.bulkScan.skippedNonCards += 1;
+      return;
+    }
 
     // Strict single-entry rule: if this phone, altPhone, party name, or firm name is ALREADY in CRM, DO NOT add again!
     if (
@@ -1515,11 +1599,17 @@ async function runBulkCardScanWorker(
             },
           });
         } catch (downloadErr) {
-          // Media download expired/failed -> count as error & continue to next photo
+          // Media download expired/failed -> mark as skipped/unavailable & continue to next photo
           const dlMsg = downloadErr instanceof Error ? downloadErr.message : String(downloadErr);
+          const isExpiredCdn =
+            /Failed to fetch stream|mmg\.whatsapp\.net|404|410|403|empty media key|bad decrypt/i.test(
+              dlMsg,
+            );
           s.bulkScan.imagesScanned += 1;
           s.bulkScan.errorsCount += 1;
-          s.bulkScan.lastError = `Photo download failed: ${dlMsg.slice(0, 140)}`;
+          s.bulkScan.lastError = isExpiredCdn
+            ? 'Kuch purani WhatsApp photo(s) phone/server se expired ya delete ho chuki hain isliye download nahi ho sakin — baaki saari photos normally scan ho gayi hain.'
+            : `Photo download failed: ${dlMsg.slice(0, 140)}`;
         }
       }
 

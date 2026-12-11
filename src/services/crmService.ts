@@ -121,7 +121,7 @@ function generateSafeId(prefix: string): string {
 
 export function subscribeLeads(uid: string, onData: (leads: Lead[]) => void): Unsubscribe {
   const path = 'leads';
-  const q = query(collection(db, path), where('ownerId', '==', uid), limit(200));
+  const q = query(collection(db, path), where('ownerId', '==', uid), limit(1000));
   return onSnapshot(
     q,
     (snapshot) => {
@@ -193,7 +193,7 @@ export function subscribeLeadForms(uid: string, onData: (forms: LeadForm[]) => v
 
 export function subscribeInvoices(uid: string, onData: (invoices: Invoice[]) => void): Unsubscribe {
   const path = 'invoices';
-  const q = query(collection(db, path), where('ownerId', '==', uid), limit(200));
+  const q = query(collection(db, path), where('ownerId', '==', uid), limit(500));
   return onSnapshot(
     q,
     (snapshot) => {

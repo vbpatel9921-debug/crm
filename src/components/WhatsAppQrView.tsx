@@ -493,8 +493,8 @@ export function WhatsAppQrView({
               </div>
             </div>
 
-            {/* Flat 3-Column Sync & Scan Metrics */}
-            <div className="border border-slate-200 rounded-lg grid grid-cols-3 divide-x divide-slate-200 bg-slate-50/60">
+            {/* Flat 4-Column Sync & Scan Metrics */}
+            <div className="border border-slate-200 rounded-lg grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 bg-slate-50/60">
               <div className="p-3.5">
                 <p className="text-[11px] font-medium text-slate-500">WhatsApp Numbers Synced</p>
                 <p className="font-mono-tabular text-lg font-semibold text-slate-900 mt-0.5">
@@ -508,9 +508,15 @@ export function WhatsAppQrView({
                 </p>
               </div>
               <div className="p-3.5">
-                <p className="text-[11px] font-medium text-slate-500">Visiting Cards Captured</p>
+                <p className="text-[11px] font-medium text-slate-500">Saved Cards in CRM</p>
                 <p className="font-mono-tabular text-lg font-semibold text-emerald-700 mt-0.5">
-                  {bulkScan?.cardsCaptured ?? 0}
+                  {leads.filter((l) => l.visitingCardStatus === 'card_received').length}
+                </p>
+              </div>
+              <div className="p-3.5">
+                <p className="text-[11px] font-medium text-slate-500">New Cards This Scan</p>
+                <p className="font-mono-tabular text-lg font-semibold text-indigo-700 mt-0.5">
+                  +{bulkScan?.cardsCaptured ?? 0}
                 </p>
               </div>
             </div>

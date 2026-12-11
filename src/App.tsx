@@ -8,6 +8,7 @@ import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   Bot,
   CalendarClock,
+  CheckCircle2,
   FileSpreadsheet,
   FileText,
   GitBranch,
@@ -126,7 +127,9 @@ function CrmWorkspace({ user }: { user: User }) {
   const [invoicePrefillLead, setInvoicePrefillLead] = useState<Lead | null>(null);
   const [waStatus, setWaStatus] = useState<WhatsAppBridgeStatus | null>(null);
   const [toast, setToast] = useState<{
+    id: number;
     message: string;
+    variant?: 'default' | 'card_saved';
     actionLabel?: string;
     onAction?: () => void;
   } | null>(null);
@@ -219,8 +222,21 @@ function CrmWorkspace({ user }: { user: User }) {
   );
 
   const notify = useCallback(
-    (message: string, action?: { label: string; onClick: () => void }) => {
-      setToast({ message, actionLabel: action?.label, onAction: action?.onClick });
+    (
+      message: string,
+      options?: {
+        label?: string;
+        onClick?: () => void;
+        variant?: 'default' | 'card_saved';
+      },
+    ) => {
+      setToast({
+        id: Date.now() + Math.random(),
+        message,
+        variant: options?.variant ?? 'default',
+        actionLabel: options?.label,
+        onAction: options?.onClick,
+      });
     },
     [],
   );
@@ -236,133 +252,175 @@ function CrmWorkspace({ user }: { user: User }) {
         // Working list updated inside loop so even 2 identical cards in the SAME batch are never saved twice
         const workingLeads: Lead[] = [...leadsRef.current];
         let savedCardsCount = 0;
+        let savedVisitingCardCount = 0;
         let lastSavedSummary = '';
+        let lastSavedLeadId: string | null = null;
         try {
           for (const item of status.pendingCapturedLeads) {
-            const targetDigits = cleanPhoneForWhatsApp(item.phone);
-            if (targetDigits.length < 6) {
-              ackIds.push(item.eventId);
-              continue;
-            }
-
-            const duplicateMatch = findDuplicateLead(workingLeads, {
-              phone: item.phone,
-              altPhone: item.altPhone,
-              name: item.name,
-              firmName: item.firmName,
-            });
-            const existing = duplicateMatch?.lead;
-
-            const cardNotesParts: string[] = [];
-            if (item.kind === 'visiting_card') {
-              cardNotesParts.push('Auto-captured from WhatsApp Visiting Card');
-              if (item.cardSentDate) cardNotesParts.push(`Card Date: ${item.cardSentDate}`);
-              if (item.altPhone) cardNotesParts.push(`Alt Phone: ${item.altPhone}`);
-              if (item.businessType) cardNotesParts.push(`Business: ${item.businessType}`);
-              if (item.gstin) cardNotesParts.push(`GSTIN: ${item.gstin}`);
-              if (item.email) cardNotesParts.push(`Email: ${item.email}`);
-              if (item.address) cardNotesParts.push(`Address: ${item.address}`);
-            }
-            const extraNotes = cardNotesParts.join(' | ');
-
-            if (existing) {
-              // STRICT SINGLE-ENTRY RULE: If this party/number already has its Visiting Card saved in CRM, NEVER add or overwrite again!
-              if (existing.visitingCardStatus === 'card_received') {
+            try {
+              const firstPhonePart = String(item.phone || '').split(/[/,;\n|]+/)[0] ?? '';
+              const safePhone = firstPhonePart
+                .replace(/[^0-9+\-\s]/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim()
+                .slice(0, 24);
+              const targetDigits = cleanPhoneForWhatsApp(safePhone);
+              if (targetDigits.length < 6) {
                 ackIds.push(item.eventId);
                 continue;
               }
 
-              // If it was previously only a text inquiry (no visiting card yet), upgrade that SINGLE existing lead in-place once
+              const duplicateMatch = findDuplicateLead(workingLeads, {
+                phone: safePhone,
+                altPhone: item.altPhone,
+                name: item.name,
+                firmName: item.firmName,
+              });
+              const existing = duplicateMatch?.lead;
+
+              const cardNotesParts: string[] = [];
               if (item.kind === 'visiting_card') {
-                const updatedNotes = mergeUniqueNotes(existing.notes, extraNotes);
-                await updateLeadDetails(existing.id, {
-                  name: item.name || existing.name,
-                  firmName: item.firmName || existing.firmName,
-                  phone: existing.phone,
-                  city: item.city || existing.city,
-                  source: existing.source,
-                  campaignId: existing.campaignId,
-                  campaignName: existing.campaignName,
-                  adName: existing.adName,
-                  visitingCardStatus: 'card_received',
-                  stage: existing.stage,
-                  dealValue: existing.dealValue,
-                  nextFollowUp: existing.nextFollowUp,
-                  lastMessage: item.lastMessage || existing.lastMessage,
-                  notes: updatedNotes,
-                });
-                // Mark as card_received in workingLeads so any 2nd card in this batch is skipped
-                const idx = workingLeads.findIndex((l) => l.id === existing.id);
-                if (idx >= 0) {
-                  workingLeads[idx] = {
-                    ...workingLeads[idx],
+                cardNotesParts.push('Auto-captured from WhatsApp Visiting Card');
+                if (item.cardSentDate) cardNotesParts.push(`Card Date: ${item.cardSentDate}`);
+                if (item.altPhone) cardNotesParts.push(`Alt Phone: ${item.altPhone}`);
+                if (item.businessType) cardNotesParts.push(`Business: ${item.businessType}`);
+                if (item.gstin) cardNotesParts.push(`GSTIN: ${item.gstin}`);
+                if (item.email) cardNotesParts.push(`Email: ${item.email}`);
+                if (item.address) cardNotesParts.push(`Address: ${item.address}`);
+              }
+              const extraNotes = cardNotesParts.join(' | ');
+
+              if (existing) {
+                // STRICT SINGLE-ENTRY RULE: If this party/number already has its Visiting Card saved in CRM, NEVER add or overwrite again!
+                if (existing.visitingCardStatus === 'card_received') {
+                  ackIds.push(item.eventId);
+                  continue;
+                }
+
+                // If it was previously only a text inquiry (no visiting card yet), upgrade that SINGLE existing lead in-place once
+                if (item.kind === 'visiting_card') {
+                  const updatedNotes = mergeUniqueNotes(existing.notes, extraNotes);
+                  await updateLeadDetails(existing.id, {
                     name: item.name || existing.name,
                     firmName: item.firmName || existing.firmName,
+                    phone: existing.phone,
+                    city: item.city || existing.city,
+                    source: existing.source,
+                    campaignId: existing.campaignId,
+                    campaignName: existing.campaignName,
+                    adName: existing.adName,
                     visitingCardStatus: 'card_received',
+                    stage: existing.stage,
+                    dealValue: existing.dealValue,
+                    nextFollowUp: existing.nextFollowUp,
+                    lastMessage: item.lastMessage || existing.lastMessage,
                     notes: updatedNotes,
-                  };
+                  });
+                  // Mark as card_received in workingLeads so any 2nd card in this batch is skipped
+                  const idx = workingLeads.findIndex((l) => l.id === existing.id);
+                  if (idx >= 0) {
+                    workingLeads[idx] = {
+                      ...workingLeads[idx],
+                      name: item.name || existing.name,
+                      firmName: item.firmName || existing.firmName,
+                      visitingCardStatus: 'card_received',
+                      notes: updatedNotes,
+                    };
+                  }
+                  savedCardsCount += 1;
+                  savedVisitingCardCount += 1;
+                  lastSavedLeadId = existing.id;
+                  lastSavedSummary = `Visiting Card auto-saved into lead: ${
+                    item.name || existing.name
+                  }${item.firmName ? ` (${item.firmName})` : ''}`;
                 }
+              } else {
+                const newId = await createLead(uid, {
+                  name: item.name || item.firmName || 'WhatsApp Client',
+                  firmName: item.firmName || '',
+                  phone: safePhone,
+                  city: item.city || '',
+                  source: 'direct_whatsapp',
+                  campaignName:
+                    item.kind === 'visiting_card'
+                      ? 'WhatsApp Visiting Card Auto-Capture'
+                      : 'WhatsApp Web Live Inquiry',
+                  visitingCardStatus: item.visitingCardStatus,
+                  stage: 'new',
+                  dealValue: 0,
+                  nextFollowUp: getTodayISO(),
+                  lastMessage: item.lastMessage,
+                  notes: extraNotes,
+                });
+                workingLeads.push({
+                  id: newId,
+                  ownerId: uid,
+                  name: item.name || item.firmName || 'WhatsApp Client',
+                  firmName: item.firmName || '',
+                  phone: safePhone,
+                  city: item.city || '',
+                  source: 'direct_whatsapp',
+                  campaignId: '',
+                  campaignName:
+                    item.kind === 'visiting_card'
+                      ? 'WhatsApp Visiting Card Auto-Capture'
+                      : 'WhatsApp Web Live Inquiry',
+                  adName: '',
+                  visitingCardStatus: item.visitingCardStatus,
+                  stage: 'new',
+                  dealValue: 0,
+                  nextFollowUp: getTodayISO(),
+                  lastMessage: item.lastMessage,
+                  notes: extraNotes,
+                });
                 savedCardsCount += 1;
-                lastSavedSummary = `Visiting Card saved into existing lead: ${
-                  item.name || existing.name
-                }${item.firmName ? ` (${item.firmName})` : ''}`;
+                if (item.kind === 'visiting_card') {
+                  savedVisitingCardCount += 1;
+                  lastSavedLeadId = newId;
+                }
+                lastSavedSummary =
+                  item.kind === 'visiting_card'
+                    ? `Visiting Card auto-saved: ${item.name || item.firmName}${
+                        item.firmName ? ` (${item.firmName})` : ''
+                      }`
+                    : `New WhatsApp Lead saved & Visiting Card requested: ${item.name}`;
               }
-            } else {
-              const newId = await createLead(uid, {
-                name: item.name || 'WhatsApp Client',
-                firmName: item.firmName || '',
-                phone: item.phone,
-                city: item.city || '',
-                source: 'direct_whatsapp',
-                campaignName:
-                  item.kind === 'visiting_card'
-                    ? 'WhatsApp Visiting Card Auto-Capture'
-                    : 'WhatsApp Web Live Inquiry',
-                visitingCardStatus: item.visitingCardStatus,
-                stage: 'new',
-                dealValue: 0,
-                nextFollowUp: getTodayISO(),
-                lastMessage: item.lastMessage,
-                notes: extraNotes,
-              });
-              workingLeads.push({
-                id: newId,
-                ownerId: uid,
-                name: item.name || 'WhatsApp Client',
-                firmName: item.firmName || '',
-                phone: item.phone,
-                city: item.city || '',
-                source: 'direct_whatsapp',
-                campaignId: '',
-                campaignName:
-                  item.kind === 'visiting_card'
-                    ? 'WhatsApp Visiting Card Auto-Capture'
-                    : 'WhatsApp Web Live Inquiry',
-                adName: '',
-                visitingCardStatus: item.visitingCardStatus,
-                stage: 'new',
-                dealValue: 0,
-                nextFollowUp: getTodayISO(),
-                lastMessage: item.lastMessage,
-                notes: extraNotes,
-              });
-              savedCardsCount += 1;
-              lastSavedSummary =
-                item.kind === 'visiting_card'
-                  ? `New Lead auto-saved from Visiting Card: ${item.name}${
-                      item.firmName ? ` (${item.firmName})` : ''
-                    }`
-                  : `New WhatsApp Lead saved & Visiting Card requested: ${item.name}`;
+              ackIds.push(item.eventId);
+            } catch (itemErr) {
+              console.warn('Skipped malformed captured WhatsApp lead:', item.name, itemErr);
+              ackIds.push(item.eventId);
             }
-            ackIds.push(item.eventId);
           }
 
           if (ackIds.length > 0) {
             await ackWhatsAppCapturedLeads(ackIds);
           }
-          if (savedCardsCount > 1) {
-            notify(`Captured & saved ${savedCardsCount} unique Visiting Card leads into CRM!`);
-          } else if (savedCardsCount === 1 && lastSavedSummary) {
+          if (savedVisitingCardCount > 1) {
+            notify(
+              `${savedVisitingCardCount} WhatsApp Visiting Cards auto-saved into CRM!`,
+              {
+                variant: 'card_saved',
+                label: 'View Leads',
+                onClick: () => {
+                  setActiveTab('leads');
+                  setToast(null);
+                },
+              },
+            );
+          } else if (savedVisitingCardCount === 1 && lastSavedSummary) {
+            const targetLeadId = lastSavedLeadId;
+            notify(lastSavedSummary, {
+              variant: 'card_saved',
+              label: targetLeadId ? 'View Lead' : undefined,
+              onClick: targetLeadId
+                ? () => {
+                    setActiveTab('leads');
+                    setSelectedLeadId(targetLeadId);
+                    setToast(null);
+                  }
+                : undefined,
+            });
+          } else if (savedCardsCount > 0 && lastSavedSummary) {
             notify(lastSavedSummary);
           }
         } finally {
@@ -428,7 +486,8 @@ function CrmWorkspace({ user }: { user: User }) {
 
   useEffect(() => {
     if (!toast) return;
-    const duration = toast.actionLabel ? 6000 : 3400;
+    const duration =
+      toast.variant === 'card_saved' ? 5200 : toast.actionLabel ? 6000 : 3400;
     const timer = setTimeout(() => setToast(null), duration);
     return () => clearTimeout(timer);
   }, [toast]);
@@ -719,6 +778,13 @@ function CrmWorkspace({ user }: { user: User }) {
             <SettingsView
               uid={uid}
               settings={settings}
+              dataCounts={{
+                leads: leads.length,
+                campaigns: campaigns.length,
+                invoices: invoices.length,
+                templates: templates.length,
+                forms: forms.length,
+              }}
               onNotify={notify}
             />
           )}
@@ -759,10 +825,21 @@ function CrmWorkspace({ user }: { user: User }) {
 
       {toast && (
         <div
+          key={toast.id}
           role="status"
-          className="fixed bottom-5 right-5 z-50 bg-slate-900 text-white text-xs sm:text-sm font-medium px-4 py-3 rounded-lg shadow-lg max-w-md flex items-center gap-3"
+          aria-live="polite"
+          className={`fixed bottom-5 right-5 z-50 animate-toast-slide-in text-xs sm:text-sm font-medium px-4 py-3 rounded-xl shadow-xl max-w-md flex items-center gap-3 border ${
+            toast.variant === 'card_saved'
+              ? 'bg-emerald-950 text-white border-emerald-500/40'
+              : 'bg-slate-900 text-white border-slate-700/60'
+          }`}
         >
-          <span className="flex-1">{toast.message}</span>
+          {toast.variant === 'card_saved' && (
+            <span className="w-7 h-7 rounded-full bg-emerald-500/20 border border-emerald-400/40 flex items-center justify-center shrink-0 animate-checkmark-pop">
+              <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+            </span>
+          )}
+          <span className="flex-1 leading-snug">{toast.message}</span>
           {toast.actionLabel && toast.onAction && (
             <button
               type="button"
@@ -772,6 +849,14 @@ function CrmWorkspace({ user }: { user: User }) {
               {toast.actionLabel}
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            aria-label="Dismiss notification"
+            className="p-1 text-white/60 hover:text-white rounded transition-colors shrink-0 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
     </div>
