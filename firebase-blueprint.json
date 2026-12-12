@@ -150,6 +150,11 @@
         "defaultGreetingMsg": { "type": "string", "maxLength": 800 },
         "defaultAdFormThankYou": { "type": "string", "maxLength": 300 },
         "defaultFollowUpDays": { "type": "number" },
+        "aiProvider": { "type": "string", "enum": ["auto", "gemini", "openai"] },
+        "metaPixelId": { "type": "string", "maxLength": 24, "pattern": "^[0-9]*$" },
+        "metaPageUrl": { "type": "string", "maxLength": 200, "pattern": "^$|^https://[a-zA-Z0-9._~:/?#\\[\\]@!$&'()*+,;=%\\-]+$" },
+        "metaAdAccountId": { "type": "string", "maxLength": 40, "pattern": "^[a-zA-Z0-9_\\-]*$" },
+        "metaBusinessId": { "type": "string", "maxLength": 40, "pattern": "^[0-9]*$" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

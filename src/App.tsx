@@ -43,6 +43,7 @@ import {
   type SendWhatsAppRequest,
   type WhatsAppBridgeStatus,
 } from './services/whatsappBridgeService';
+import { syncAiProviderPreference } from './services/aiService';
 import {
   DEFAULT_WORKSPACE_SETTINGS,
   type Campaign,
@@ -106,6 +107,93 @@ function getPublicFormIdFromLocation(): string | null {
   return pathMatch ? pathMatch[1] : null;
 }
 
+const BRANDING_CACHE_KEY = 'adflow_crm_branding_v1';
+const DEFAULT_FAVICON_DATA_URI =
+  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23047857'/%3E%3Cpath d='M32 14c-9.94 0-18 7.64-18 17.07 0 3.24.96 6.27 2.63 8.85L14 50l10.6-2.78A18.7 18.7 0 0 0 32 48.14c9.94 0 18-7.64 18-17.07S41.94 14 32 14zm-6 12.5h12a2 2 0 1 1 0 4H26a2 2 0 1 1 0-4zm0 8h8a2 2 0 1 1 0 4h-8a2 2 0 1 1 0-4z' fill='%23ffffff'/%3E%3C/svg%3E";
+
+function isSafeLogoDataUrl(url: string): boolean {
+  const trimmed = url.trim();
+  return (
+    trimmed.startsWith('data:image/png;base64,') ||
+    trimmed.startsWith('data:image/jpeg;base64,') ||
+    trimmed.startsWith('data:image/webp;base64,')
+  );
+}
+
+function setDocumentFaviconHref(href: string, type: string): void {
+  if (typeof document === 'undefined') return;
+  const head = document.head;
+  if (!head) return;
+
+  // Replace icon links cleanly so Chrome refreshes the tab icon immediately
+  const existingIcons = head.querySelectorAll(
+    'link[rel="icon"], link[rel="shortcut icon"], link[rel="apple-touch-icon"]',
+  );
+  existingIcons.forEach((node) => node.remove());
+
+  const iconLink = document.createElement('link');
+  iconLink.id = 'app-favicon';
+  iconLink.rel = 'icon';
+  iconLink.type = type;
+  iconLink.href = href;
+  head.appendChild(iconLink);
+
+  const shortcutLink = document.createElement('link');
+  shortcutLink.rel = 'shortcut icon';
+  shortcutLink.type = type;
+  shortcutLink.href = href;
+  head.appendChild(shortcutLink);
+
+  const appleLink = document.createElement('link');
+  appleLink.rel = 'apple-touch-icon';
+  appleLink.href = href;
+  head.appendChild(appleLink);
+}
+
+function applyBrowserTabBranding(crmName: string, crmLogoDataUrl: string): void {
+  if (typeof document === 'undefined') return;
+  const safeName = (crmName || '').trim() || 'AdFlow WA CRM';
+  document.title = safeName;
+
+  if (!crmLogoDataUrl || !isSafeLogoDataUrl(crmLogoDataUrl)) {
+    setDocumentFaviconHref(DEFAULT_FAVICON_DATA_URI, 'image/svg+xml');
+    return;
+  }
+
+  // Render uploaded logo centered inside a crisp 64x64 square PNG so Chrome never stretches wide logos
+  const img = new Image();
+  img.onload = () => {
+    try {
+      const size = 64;
+      const canvas = document.createElement('canvas');
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        setDocumentFaviconHref(crmLogoDataUrl, 'image/png');
+        return;
+      }
+      ctx.clearRect(0, 0, size, size);
+      const pad = 4;
+      const maxDim = size - pad * 2;
+      const scale = Math.min(maxDim / img.width, maxDim / img.height);
+      const drawW = Math.max(1, Math.round(img.width * scale));
+      const drawH = Math.max(1, Math.round(img.height * scale));
+      const offsetX = Math.round((size - drawW) / 2);
+      const offsetY = Math.round((size - drawH) / 2);
+      ctx.drawImage(img, offsetX, offsetY, drawW, drawH);
+      const squarePng = canvas.toDataURL('image/png');
+      setDocumentFaviconHref(squarePng, 'image/png');
+    } catch {
+      setDocumentFaviconHref(crmLogoDataUrl, 'image/png');
+    }
+  };
+  img.onerror = () => {
+    setDocumentFaviconHref(DEFAULT_FAVICON_DATA_URI, 'image/svg+xml');
+  };
+  img.src = crmLogoDataUrl;
+}
+
 function CrmWorkspace({ user }: { user: User }) {
   const [activeTab, setActiveTab] = useState<NavTab>('leads');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -160,8 +248,25 @@ function CrmWorkspace({ user }: { user: User }) {
   }, [leads, loadingData]);
 
   useEffect(() => {
-    document.title = settings.crmName || 'AdFlow WA CRM';
-  }, [settings.crmName]);
+    const safeName = settings.crmName || 'AdFlow WA CRM';
+    const safeLogo = settings.crmLogoDataUrl || '';
+    applyBrowserTabBranding(safeName, safeLogo);
+    try {
+      window.localStorage.setItem(
+        BRANDING_CACHE_KEY,
+        JSON.stringify({ name: safeName, logo: safeLogo }),
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [settings.crmName, settings.crmLogoDataUrl]);
+
+  useEffect(() => {
+    const provider = settings.aiProvider || 'auto';
+    void syncAiProviderPreference(provider).catch(() => {
+      // ignore transient sync error
+    });
+  }, [settings.aiProvider]);
 
   useEffect(() => {
     setLoadingData(true);
@@ -867,6 +972,18 @@ export default function App() {
   const publicFormId = useMemo(() => getPublicFormIdFromLocation(), []);
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
+
+  useEffect(() => {
+    try {
+      const cachedRaw = window.localStorage.getItem(BRANDING_CACHE_KEY);
+      if (cachedRaw) {
+        const parsed = JSON.parse(cachedRaw) as { name?: string; logo?: string };
+        applyBrowserTabBranding(parsed.name || 'AdFlow WA CRM', parsed.logo || '');
+      }
+    } catch {
+      // ignore invalid cache
+    }
+  }, []);
 
   useEffect(() => {
     if (publicFormId) return;

@@ -26,6 +26,34 @@ const __dirname = path.dirname(__filename);
 const PORT = 3000;
 const MODEL_NAME = 'gemini-4-hydrogen';
 const CARD_LITE_MODEL = 'gemini-3.5-flash-lite';
+const DEFAULT_OPENAI_MODEL = 'gpt-4o-mini';
+
+type AiProviderMode = 'auto' | 'gemini' | 'openai';
+const userAiProviderPref = new Map<string, AiProviderMode>();
+
+function sanitizeAiProvider(raw: unknown): AiProviderMode {
+  return raw === 'gemini' || raw === 'openai' || raw === 'auto' ? raw : 'auto';
+}
+
+function getUserAiProvider(userId: string, override?: unknown): AiProviderMode {
+  if (override === 'gemini' || override === 'openai' || override === 'auto') {
+    userAiProviderPref.set(userId, override);
+    return override;
+  }
+  return userAiProviderPref.get(userId) ?? 'auto';
+}
+
+function hasGeminiKey(): boolean {
+  return Boolean(process.env.GEMINI_API_KEY?.trim());
+}
+
+function hasOpenAiKey(): boolean {
+  return Boolean(process.env.OPENAI_API_KEY?.trim());
+}
+
+function getOpenAiModel(): string {
+  return process.env.OPENAI_MODEL?.trim() || DEFAULT_OPENAI_MODEL;
+}
 
 interface FirebaseAppletConfig {
   apiKey?: string;
@@ -44,10 +72,10 @@ try {
 }
 
 function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
     throw new Error(
-      'GEMINI_API_KEY is not configured. Add it in Settings > Secrets to enable AI features.',
+      'GEMINI_API_KEY is not configured. Add it in Settings > Secrets (or server .env) to enable Gemini AI.',
     );
   }
   return new GoogleGenAI({
@@ -58,6 +86,54 @@ function getAiClient(): GoogleGenAI {
       },
     },
   });
+}
+
+type OpenAiContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string; detail?: 'low' | 'high' | 'auto' } };
+
+interface OpenAiChatMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string | OpenAiContentPart[];
+}
+
+async function callOpenAiChat(params: {
+  messages: OpenAiChatMessage[];
+  jsonObject?: boolean;
+  maxTokens?: number;
+}): Promise<string> {
+  const apiKey = process.env.OPENAI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error(
+      'OPENAI_API_KEY is not configured on the server. Add OPENAI_API_KEY in server environment secrets to use OpenAI.',
+    );
+  }
+
+  const res = await fetch('https://api.openai.com/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: getOpenAiModel(),
+      messages: params.messages,
+      ...(params.jsonObject ? { response_format: { type: 'json_object' } } : {}),
+      ...(params.maxTokens ? { max_tokens: params.maxTokens } : {}),
+    }),
+  });
+
+  const data = (await res.json().catch(() => ({}))) as {
+    choices?: Array<{ message?: { content?: string } }>;
+    error?: { message?: string; code?: string };
+  };
+
+  if (!res.ok) {
+    const errMsg = data.error?.message || `OpenAI API error (${res.status})`;
+    throw new Error(`OpenAI (${res.status}): ${errMsg}`);
+  }
+
+  return (data.choices?.[0]?.message?.content ?? '').trim();
 }
 
 interface AuthedRequest extends Request {
@@ -122,10 +198,16 @@ async function verifyFirebaseToken(
 
 function formatApiError(err: unknown): { status: number; message: string } {
   const raw = err instanceof Error ? err.message : String(err);
+  if (raw.includes('OPENAI_API_KEY')) {
+    return {
+      status: 500,
+      message: 'OpenAI is not configured on the server yet. Add OPENAI_API_KEY in server environment secrets or switch AI Engine to Gemini.',
+    };
+  }
   if (raw.includes('API_KEY_INVALID') || raw.includes('PERMISSION_DENIED') || raw.includes('GEMINI_API_KEY')) {
     return {
       status: 500,
-      message: 'Please check your GEMINI_API_KEY in Settings > Secrets.',
+      message: 'Please check your GEMINI_API_KEY in Settings > Secrets (or switch AI Engine to OpenAI).',
     };
   }
   if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429')) {
@@ -166,10 +248,78 @@ async function startServer() {
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
+      geminiConfigured: hasGeminiKey(),
+      openaiConfigured: hasOpenAiKey(),
       whatsappWebhookConfigured: Boolean(
         process.env.WHATSAPP_ACCESS_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID,
       ),
     });
+  });
+
+  // =========================================================================
+  // Server Integration Status & Connection Test (Never exposes secret values)
+  // =========================================================================
+  app.get('/api/integrations/status', verifyFirebaseToken, (req: AuthedRequest, res: Response) => {
+    const userId = req.userId!;
+    res.json({
+      geminiConfigured: hasGeminiKey(),
+      openaiConfigured: hasOpenAiKey(),
+      openaiModel: getOpenAiModel(),
+      metaCloudConfigured: Boolean(
+        process.env.WHATSAPP_ACCESS_TOKEN?.trim() && process.env.WHATSAPP_PHONE_NUMBER_ID?.trim(),
+      ),
+      metaWebhookVerifyConfigured: Boolean(process.env.WHATSAPP_VERIFY_TOKEN?.trim()),
+      preferredProvider: getUserAiProvider(userId),
+    });
+  });
+
+  app.post('/api/integrations/provider', verifyFirebaseToken, (req: AuthedRequest, res: Response) => {
+    const userId = req.userId!;
+    const { aiProvider } = (req.body ?? {}) as { aiProvider?: unknown };
+    const clean = sanitizeAiProvider(aiProvider);
+    userAiProviderPref.set(userId, clean);
+    res.json({ ok: true, preferredProvider: clean });
+  });
+
+  app.post('/api/integrations/test', verifyFirebaseToken, async (req: AuthedRequest, res: Response) => {
+    try {
+      const { target } = (req.body ?? {}) as { target?: string };
+      if (target === 'openai') {
+        const reply = await callOpenAiChat({
+          messages: [{ role: 'user', content: 'Reply with exactly: OK' }],
+          maxTokens: 12,
+        });
+        res.json({
+          ok: true,
+          provider: 'openai',
+          model: getOpenAiModel(),
+          message: `OpenAI (${getOpenAiModel()}) connected successfully${reply ? ` — reply: "${reply.slice(0, 30)}"` : ''}.`,
+        });
+        return;
+      }
+
+      if (target === 'gemini') {
+        const ai = getAiClient();
+        const response = await ai.models.generateContent({
+          model: CARD_LITE_MODEL,
+          contents: 'Reply with exactly: OK',
+          config: { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } },
+        });
+        const text = (response.text ?? '').trim();
+        res.json({
+          ok: true,
+          provider: 'gemini',
+          model: CARD_LITE_MODEL,
+          message: `Google Gemini connected successfully${text ? ` — reply: "${text.slice(0, 30)}"` : ''}.`,
+        });
+        return;
+      }
+
+      res.status(400).json({ error: 'Specify target as "gemini" or "openai".' });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
   });
 
   // =========================================================================
@@ -469,6 +619,186 @@ If a field is not printed on the card, return an empty string "". Never hallucin
     throw lastErr instanceof Error ? lastErr : new Error('Batch visiting card OCR failed.');
   }
 
+  async function extractVisitingCardWithOpenAi(params: {
+    imageBase64: string;
+    imageMimeType: string;
+    senderPhoneHint?: string;
+  }): Promise<VisitingCardExtraction> {
+    const raw = await callOpenAiChat({
+      jsonObject: true,
+      messages: [
+        {
+          role: 'system',
+          content: `${CARD_OCR_SYSTEM_INSTRUCTION}
+Return strictly a JSON object with keys: isVisitingCard (boolean), name, firmName, phone, altPhone, email, city, address, gstin, businessType, welcomeReply (a polite Hinglish WhatsApp confirmation message thanking them for sending their visiting card). All missing text fields must be "".`,
+        },
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'image_url',
+              image_url: {
+                url: `data:${params.imageMimeType};base64,${params.imageBase64}`,
+                detail: 'high',
+              },
+            },
+            {
+              type: 'text',
+              text: `Read this Business Visiting Card and return the JSON object.${
+                params.senderPhoneHint
+                  ? ` Fallback WhatsApp sender phone if missing on card: ${String(params.senderPhoneHint).slice(0, 24)}`
+                  : ''
+              }`,
+            },
+          ],
+        },
+      ],
+    });
+
+    const parsed = JSON.parse(raw || '{}') as Partial<VisitingCardExtraction>;
+    return {
+      isVisitingCard: Boolean(parsed.isVisitingCard),
+      name: String(parsed.name ?? ''),
+      firmName: String(parsed.firmName ?? ''),
+      phone: String(parsed.phone ?? ''),
+      altPhone: String(parsed.altPhone ?? ''),
+      email: String(parsed.email ?? ''),
+      city: String(parsed.city ?? ''),
+      address: String(parsed.address ?? ''),
+      gstin: String(parsed.gstin ?? ''),
+      businessType: String(parsed.businessType ?? ''),
+      welcomeReply: String(parsed.welcomeReply ?? ''),
+    };
+  }
+
+  async function extractVisitingCardBatchWithOpenAi(
+    items: VisitingCardBatchItem[],
+  ): Promise<VisitingCardExtraction[]> {
+    if (items.length === 0) return [];
+    if (items.length === 1) {
+      return [await extractVisitingCardWithOpenAi(items[0])];
+    }
+
+    const userContent: OpenAiContentPart[] = [
+      {
+        type: 'text',
+        text: `Analyze ALL ${items.length} WhatsApp photos below independently. Return a JSON object {"items": [...]} where "items" has EXACTLY ${items.length} objects (index 0 to ${items.length - 1}) with keys: index, isVisitingCard, name, firmName, phone, altPhone, email, city, address, gstin, businessType.`,
+      },
+    ];
+    items.forEach((item, idx) => {
+      userContent.push({
+        type: 'text',
+        text: `--- PHOTO INDEX ${idx} ---${
+          item.senderPhoneHint
+            ? ` (Fallback phone ONLY if missing on card: ${String(item.senderPhoneHint).slice(0, 24)})`
+            : ''
+        }`,
+      });
+      userContent.push({
+        type: 'image_url',
+        image_url: {
+          url: `data:${item.imageMimeType};base64,${item.imageBase64}`,
+          detail: 'low',
+        },
+      });
+    });
+
+    const raw = await callOpenAiChat({
+      jsonObject: true,
+      messages: [
+        {
+          role: 'system',
+          content: `${CARD_OCR_SYSTEM_INSTRUCTION}\nAnalyze ${items.length} separate photos indexed 0..${items.length - 1} without mixing details between photos.`,
+        },
+        { role: 'user', content: userContent },
+      ],
+    });
+
+    const parsedObj = JSON.parse(raw || '{}') as {
+      items?: Array<Partial<VisitingCardExtraction> & { index?: number }>;
+    };
+    const parsedList = Array.isArray(parsedObj.items) ? parsedObj.items : [];
+    const byIndex = new Map<number, Partial<VisitingCardExtraction>>();
+    parsedList.forEach((row, pos) => {
+      const targetIdx =
+        typeof row.index === 'number' &&
+        Number.isInteger(row.index) &&
+        row.index >= 0 &&
+        row.index < items.length
+          ? row.index
+          : pos;
+      if (!byIndex.has(targetIdx)) byIndex.set(targetIdx, row);
+    });
+
+    return items.map((_, idx) => {
+      const row = byIndex.get(idx) ?? {};
+      return {
+        isVisitingCard: Boolean(row.isVisitingCard),
+        name: String(row.name ?? ''),
+        firmName: String(row.firmName ?? ''),
+        phone: String(row.phone ?? ''),
+        altPhone: String(row.altPhone ?? ''),
+        email: String(row.email ?? ''),
+        city: String(row.city ?? ''),
+        address: String(row.address ?? ''),
+        gstin: String(row.gstin ?? ''),
+        businessType: String(row.businessType ?? ''),
+        welcomeReply: '',
+      };
+    });
+  }
+
+  async function extractVisitingCardForUser(
+    userId: string,
+    params: { imageBase64: string; imageMimeType: string; senderPhoneHint?: string },
+    providerOverride?: unknown,
+  ): Promise<VisitingCardExtraction> {
+    const mode = getUserAiProvider(userId, providerOverride);
+    if (mode === 'openai') {
+      return extractVisitingCardWithOpenAi(params);
+    }
+    if (mode === 'gemini') {
+      return extractVisitingCardWithGemini(params);
+    }
+    // Auto mode: Gemini first, automatic OpenAI fallback if Gemini is missing or rate-limited
+    if (!hasGeminiKey() && hasOpenAiKey()) {
+      return extractVisitingCardWithOpenAi(params);
+    }
+    try {
+      return await extractVisitingCardWithGemini(params);
+    } catch (err) {
+      if (hasOpenAiKey() && isQuotaOrRateLimitErr(err)) {
+        return extractVisitingCardWithOpenAi(params);
+      }
+      throw err;
+    }
+  }
+
+  async function extractVisitingCardBatchForUser(
+    userId: string,
+    items: VisitingCardBatchItem[],
+    providerOverride?: unknown,
+  ): Promise<VisitingCardExtraction[]> {
+    const mode = getUserAiProvider(userId, providerOverride);
+    if (mode === 'openai') {
+      return extractVisitingCardBatchWithOpenAi(items);
+    }
+    if (mode === 'gemini') {
+      return extractVisitingCardBatchWithGemini(items);
+    }
+    if (!hasGeminiKey() && hasOpenAiKey()) {
+      return extractVisitingCardBatchWithOpenAi(items);
+    }
+    try {
+      return await extractVisitingCardBatchWithGemini(items);
+    } catch (err) {
+      if (hasOpenAiKey() && isQuotaOrRateLimitErr(err)) {
+        return extractVisitingCardBatchWithOpenAi(items);
+      }
+      throw err;
+    }
+  }
+
   // =========================================================================
   // WhatsApp Web QR Scan & Live Auto-Reply / Auto-Capture Bridge Endpoints
   // =========================================================================
@@ -478,7 +808,7 @@ If a field is not printed on the card, return an empty string "". Never hallucin
       const status = await getWhatsAppStatusWithAutoRestore(
         userId,
         req.idToken,
-        extractVisitingCardWithGemini,
+        (params) => extractVisitingCardForUser(userId, params),
       );
       res.json(status);
     } catch (err) {
@@ -493,7 +823,7 @@ If a field is not printed on the card, return an empty string "". Never hallucin
       const { fresh } = (req.body ?? {}) as { fresh?: boolean };
       const status = await connectWhatsApp(
         userId,
-        extractVisitingCardWithGemini,
+        (params) => extractVisitingCardForUser(userId, params),
         Boolean(fresh),
         req.idToken,
       );
@@ -555,7 +885,7 @@ If a field is not printed on the card, return an empty string "". Never hallucin
         message,
         typeof recipientName === 'string' ? recipientName : undefined,
         req.idToken,
-        extractVisitingCardWithGemini,
+        (params) => extractVisitingCardForUser(userId, params),
       );
       res.json({ ok: true, fromNumber: result.fromNumber, toPhone: result.toPhone });
     } catch (err) {
@@ -572,11 +902,15 @@ If a field is not printed on the card, return an empty string "". Never hallucin
         rescanAll?: boolean;
         maxImages?: number;
       };
-      const status = startWhatsAppHistoryCardScan(userId, extractVisitingCardWithGemini, {
-        rescanAll: Boolean(rescanAll),
-        maxImages: typeof maxImages === 'number' ? maxImages : 2500,
-        extractBatch: extractVisitingCardBatchWithGemini,
-      });
+      const status = startWhatsAppHistoryCardScan(
+        userId,
+        (params) => extractVisitingCardForUser(userId, params),
+        {
+          rescanAll: Boolean(rescanAll),
+          maxImages: typeof maxImages === 'number' ? maxImages : 2500,
+          extractBatch: (items) => extractVisitingCardBatchForUser(userId, items),
+        },
+      );
       res.json(status);
     } catch (err) {
       res.status(400).json({
@@ -627,10 +961,12 @@ If a field is not printed on the card, return an empty string "". Never hallucin
   // =========================================================================
   app.post('/api/ai/scan-visiting-card', verifyFirebaseToken, async (req: AuthedRequest, res: Response) => {
     try {
-      const { imageBase64, imageMimeType, senderPhoneHint } = req.body as {
+      const userId = req.userId!;
+      const { imageBase64, imageMimeType, senderPhoneHint, aiProvider } = req.body as {
         imageBase64?: string;
         imageMimeType?: string;
         senderPhoneHint?: string;
+        aiProvider?: string;
       };
 
       const allowedMimes = ['image/png', 'image/jpeg', 'image/webp'];
@@ -644,11 +980,11 @@ If a field is not printed on the card, return an empty string "". Never hallucin
         return;
       }
 
-      const parsed = await extractVisitingCardWithGemini({
-        imageBase64,
-        imageMimeType,
-        senderPhoneHint,
-      });
+      const parsed = await extractVisitingCardForUser(
+        userId,
+        { imageBase64, imageMimeType, senderPhoneHint },
+        aiProvider,
+      );
       res.json(parsed);
     } catch (err) {
       const formatted = formatApiError(err);
@@ -714,58 +1050,104 @@ IMPORTANT VISITING CARD RULE:
           : 'Scan this WhatsApp Web screenshot and extract all visible genuine customer inquiries/leads.',
       });
 
-      const ai = getAiClient();
-      const response = await ai.models.generateContent({
-        model: MODEL_NAME,
-        contents: { parts },
-        config: {
-          systemInstruction: systemPrompt,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              summary: { type: Type.STRING },
-              leads: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    name: { type: Type.STRING },
-                    firmName: { type: Type.STRING },
-                    phone: { type: Type.STRING },
-                    city: { type: Type.STRING },
-                    campaignHint: { type: Type.STRING },
-                    requirement: { type: Type.STRING },
-                    lastMessage: { type: Type.STRING },
-                    estimatedBudget: { type: Type.NUMBER },
-                    priority: { type: Type.STRING },
-                    hasVisitingCard: { type: Type.BOOLEAN },
-                    suggestedReply: { type: Type.STRING },
+      const userId = req.userId!;
+      const provider = getUserAiProvider(userId, (req.body as { aiProvider?: string })?.aiProvider);
+
+      const runOpenAiScan = async () => {
+        const userParts: OpenAiContentPart[] = [];
+        if (hasImage && imageBase64 && imageMimeType) {
+          userParts.push({
+            type: 'image_url',
+            image_url: { url: `data:${imageMimeType};base64,${imageBase64}`, detail: 'high' },
+          });
+        }
+        userParts.push({
+          type: 'text',
+          text: cleanText
+            ? `Scan the following WhatsApp Web chat content and extract all genuine customer leads:\n\n${cleanText}`
+            : 'Scan this WhatsApp Web screenshot and extract all visible genuine customer inquiries/leads.',
+        });
+        return callOpenAiChat({
+          jsonObject: true,
+          messages: [
+            {
+              role: 'system',
+              content: `${systemPrompt}\nReturn strictly a JSON object {"summary": "...", "leads": [{"name":"","firmName":"","phone":"","city":"","campaignHint":"","requirement":"","lastMessage":"","estimatedBudget":0,"priority":"warm","hasVisitingCard":false,"suggestedReply":""}]}.`,
+            },
+            { role: 'user', content: userParts },
+          ],
+        });
+      };
+
+      const runGeminiScan = async () => {
+        const ai = getAiClient();
+        const response = await ai.models.generateContent({
+          model: MODEL_NAME,
+          contents: { parts },
+          config: {
+            systemInstruction: systemPrompt,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                summary: { type: Type.STRING },
+                leads: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      name: { type: Type.STRING },
+                      firmName: { type: Type.STRING },
+                      phone: { type: Type.STRING },
+                      city: { type: Type.STRING },
+                      campaignHint: { type: Type.STRING },
+                      requirement: { type: Type.STRING },
+                      lastMessage: { type: Type.STRING },
+                      estimatedBudget: { type: Type.NUMBER },
+                      priority: { type: Type.STRING },
+                      hasVisitingCard: { type: Type.BOOLEAN },
+                      suggestedReply: { type: Type.STRING },
+                    },
+                    required: [
+                      'name',
+                      'firmName',
+                      'phone',
+                      'city',
+                      'campaignHint',
+                      'requirement',
+                      'lastMessage',
+                      'estimatedBudget',
+                      'priority',
+                      'hasVisitingCard',
+                      'suggestedReply',
+                    ],
                   },
-                  required: [
-                    'name',
-                    'firmName',
-                    'phone',
-                    'city',
-                    'campaignHint',
-                    'requirement',
-                    'lastMessage',
-                    'estimatedBudget',
-                    'priority',
-                    'hasVisitingCard',
-                    'suggestedReply',
-                  ],
                 },
               },
+              required: ['summary', 'leads'],
             },
-            required: ['summary', 'leads'],
           },
-        },
-      });
+        });
+        return (response.text ?? '{}').trim();
+      };
 
-      const jsonText = (response.text ?? '{}').trim();
-      const parsed = JSON.parse(jsonText) as {
+      let jsonText = '{}';
+      if (provider === 'openai' || (provider === 'auto' && !hasGeminiKey() && hasOpenAiKey())) {
+        jsonText = await runOpenAiScan();
+      } else {
+        try {
+          jsonText = await runGeminiScan();
+        } catch (err) {
+          if (provider === 'auto' && hasOpenAiKey() && isQuotaOrRateLimitErr(err)) {
+            jsonText = await runOpenAiScan();
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      const parsed = JSON.parse(jsonText || '{}') as {
         summary?: string;
         leads?: Array<Record<string, unknown>>;
       };
@@ -785,10 +1167,12 @@ IMPORTANT VISITING CARD RULE:
   // =========================================================================
   app.post('/api/ai/agent-chat', verifyFirebaseToken, async (req: AuthedRequest, res: Response) => {
     try {
-      const { message, history, crmContext } = req.body as {
+      const userId = req.userId!;
+      const { message, history, crmContext, aiProvider } = req.body as {
         message?: string;
         history?: Array<{ role: 'user' | 'model'; text: string }>;
         crmContext?: Record<string, unknown>;
+        aiProvider?: string;
       };
 
       const userPrompt = typeof message === 'string' ? message.trim().slice(0, 4000) : '';
@@ -805,7 +1189,7 @@ Rules:
 - Keep responses crisp, actionable, and structured with clear next steps or ready-to-copy WhatsApp messages.
 - Reference real lead names, firm names, deal values (₹ INR), and campaign names from the CRM snapshot.`;
 
-      const safeHistory = Array.isArray(history)
+      const cleanHistory = Array.isArray(history)
         ? history
             .filter(
               (h) =>
@@ -814,24 +1198,55 @@ Rules:
                 h.text.trim().length > 0,
             )
             .slice(-10)
-            .map((h) => ({
-              role: h.role,
-              parts: [{ text: h.text.slice(0, 2000) }],
-            }))
         : [];
 
-      const ai = getAiClient();
-      const chat = ai.chats.create({
-        model: MODEL_NAME,
-        history: safeHistory,
-        config: {
-          systemInstruction,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        },
-      });
+      const provider = getUserAiProvider(userId, aiProvider);
 
-      const response = await chat.sendMessage({ message: userPrompt });
-      res.json({ reply: (response.text ?? '').trim() });
+      const runOpenAiChat = async () =>
+        callOpenAiChat({
+          messages: [
+            { role: 'system', content: systemInstruction },
+            ...cleanHistory.map((h) => ({
+              role: (h.role === 'model' ? 'assistant' : 'user') as 'assistant' | 'user',
+              content: h.text.slice(0, 2000),
+            })),
+            { role: 'user', content: userPrompt },
+          ],
+        });
+
+      const runGeminiChat = async () => {
+        const ai = getAiClient();
+        const chat = ai.chats.create({
+          model: MODEL_NAME,
+          history: cleanHistory.map((h) => ({
+            role: h.role,
+            parts: [{ text: h.text.slice(0, 2000) }],
+          })),
+          config: {
+            systemInstruction,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          },
+        });
+        const response = await chat.sendMessage({ message: userPrompt });
+        return (response.text ?? '').trim();
+      };
+
+      let reply = '';
+      if (provider === 'openai' || (provider === 'auto' && !hasGeminiKey() && hasOpenAiKey())) {
+        reply = await runOpenAiChat();
+      } else {
+        try {
+          reply = await runGeminiChat();
+        } catch (err) {
+          if (provider === 'auto' && hasOpenAiKey() && isQuotaOrRateLimitErr(err)) {
+            reply = await runOpenAiChat();
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      res.json({ reply });
     } catch (err) {
       const formatted = formatApiError(err);
       res.status(formatted.status).json({ error: formatted.message });
@@ -843,7 +1258,8 @@ Rules:
   // =========================================================================
   app.post('/api/ai/draft-reply', verifyFirebaseToken, async (req: AuthedRequest, res: Response) => {
     try {
-      const { lead, goal, language } = req.body as {
+      const userId = req.userId!;
+      const { lead, goal, language, aiProvider } = req.body as {
         lead?: {
           name?: string;
           firmName?: string;
@@ -856,6 +1272,7 @@ Rules:
         };
         goal?: string;
         language?: 'hinglish' | 'hindi' | 'english';
+        aiProvider?: string;
       };
 
       if (!lead?.name) {
@@ -870,10 +1287,7 @@ Rules:
             ? 'warm professional Indian English'
             : 'friendly natural Hinglish (Roman Hindi + English)';
 
-      const ai = getAiClient();
-      const response = await ai.models.generateContent({
-        model: MODEL_NAME,
-        contents: `Write ONE short, high-converting WhatsApp reply message in ${langLabel}.
+      const prompt = `Write ONE short, high-converting WhatsApp reply message in ${langLabel}.
 Goal: ${(goal || 'follow up politely and move lead toward closing').slice(0, 200)}
 Lead Details:
 - Name: ${String(lead.name).slice(0, 120)}
@@ -885,13 +1299,43 @@ Lead Details:
 - Customer's Last Message: ${String(lead.lastMessage || 'None').slice(0, 500)}
 - Sales Notes: ${String(lead.notes || 'None').slice(0, 500)}
 
-Return ONLY the ready-to-send WhatsApp message text without quotes or commentary.`,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        },
-      });
+Return ONLY the ready-to-send WhatsApp message text without quotes or commentary.`;
 
-      res.json({ draft: (response.text ?? '').trim() });
+      const provider = getUserAiProvider(userId, aiProvider);
+
+      const runOpenAiDraft = async () =>
+        callOpenAiChat({
+          messages: [{ role: 'user', content: prompt }],
+        });
+
+      const runGeminiDraft = async () => {
+        const ai = getAiClient();
+        const response = await ai.models.generateContent({
+          model: MODEL_NAME,
+          contents: prompt,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          },
+        });
+        return (response.text ?? '').trim();
+      };
+
+      let draft = '';
+      if (provider === 'openai' || (provider === 'auto' && !hasGeminiKey() && hasOpenAiKey())) {
+        draft = await runOpenAiDraft();
+      } else {
+        try {
+          draft = await runGeminiDraft();
+        } catch (err) {
+          if (provider === 'auto' && hasOpenAiKey() && isQuotaOrRateLimitErr(err)) {
+            draft = await runOpenAiDraft();
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      res.json({ draft });
     } catch (err) {
       const formatted = formatApiError(err);
       res.status(formatted.status).json({ error: formatted.message });

@@ -245,7 +245,8 @@ service cloud.firestore {
           'invoiceTemplate', 'invoiceAccentColor', 'invoicePrefix', 'defaultGstRate',
           'invoiceFooterNote', 'authorizedSignatory', 'businessWhatsapp',
           'visitingCardRequestMsg', 'defaultGreetingMsg', 'defaultAdFormThankYou',
-          'defaultFollowUpDays', 'createdAt', 'updatedAt'
+          'defaultFollowUpDays', 'aiProvider', 'metaPixelId', 'metaPageUrl',
+          'metaAdAccountId', 'metaBusinessId', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
@@ -271,6 +272,11 @@ service cloud.firestore {
         && data.defaultGreetingMsg is string && data.defaultGreetingMsg.size() <= 800
         && data.defaultAdFormThankYou is string && data.defaultAdFormThankYou.size() <= 300
         && data.defaultFollowUpDays is number && data.defaultFollowUpDays >= 0 && data.defaultFollowUpDays <= 30
+        && (!('aiProvider' in data) || (data.aiProvider in ['auto', 'gemini', 'openai']))
+        && (!('metaPixelId' in data) || (data.metaPixelId is string && data.metaPixelId.size() <= 24 && data.metaPixelId.matches('^[0-9]*$')))
+        && (!('metaPageUrl' in data) || (data.metaPageUrl is string && data.metaPageUrl.size() <= 200 && data.metaPageUrl.matches('^$|^https://[a-zA-Z0-9._~:/?#\\[\\]@!$&\'()*+,;=%\\-]+$')))
+        && (!('metaAdAccountId' in data) || (data.metaAdAccountId is string && data.metaAdAccountId.size() <= 40 && data.metaAdAccountId.matches('^[a-zA-Z0-9_\\-]*$')))
+        && (!('metaBusinessId' in data) || (data.metaBusinessId is string && data.metaBusinessId.size() <= 40 && data.metaBusinessId.matches('^[0-9]*$')))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }

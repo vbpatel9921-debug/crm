@@ -188,6 +188,8 @@ export interface Invoice {
   updatedAt?: Timestamp | null;
 }
 
+export type AiProviderMode = 'auto' | 'gemini' | 'openai';
+
 export interface WorkspaceSettings {
   ownerId: string;
   crmName: string;
@@ -212,6 +214,11 @@ export interface WorkspaceSettings {
   defaultGreetingMsg: string;
   defaultAdFormThankYou: string;
   defaultFollowUpDays: number;
+  aiProvider?: AiProviderMode;
+  metaPixelId?: string;
+  metaPageUrl?: string;
+  metaAdAccountId?: string;
+  metaBusinessId?: string;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
@@ -242,6 +249,11 @@ export const DEFAULT_WORKSPACE_SETTINGS: Omit<WorkspaceSettings, 'ownerId' | 'cr
   defaultAdFormThankYou:
     'Dhanyavaad! Aapki inquiry mil gayi hai. Hum jaldi aapko WhatsApp par details bhejenge.',
   defaultFollowUpDays: 0,
+  aiProvider: 'auto',
+  metaPixelId: '',
+  metaPageUrl: '',
+  metaAdAccountId: '',
+  metaBusinessId: '',
 };
 
 export interface LeadStageConfig {

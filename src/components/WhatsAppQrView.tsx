@@ -205,6 +205,7 @@ export function WhatsAppQrView({
     }
   };
 
+  const isCheckingSession = waStatus === null;
   const status = waStatus?.status ?? 'disconnected';
   const qrDataUrl = waStatus?.qrDataUrl ?? null;
   const bulkScan = waStatus?.bulkScan;
@@ -229,22 +230,26 @@ export function WhatsAppQrView({
             </div>
             <span
               className={`text-xs font-semibold shrink-0 ${
-                status === 'connected'
-                  ? 'text-emerald-700'
-                  : status === 'qr'
-                    ? 'text-blue-700'
-                    : status === 'connecting'
-                      ? 'text-amber-700'
-                      : 'text-slate-500'
+                isCheckingSession
+                  ? 'text-amber-700'
+                  : status === 'connected'
+                    ? 'text-emerald-700'
+                    : status === 'qr'
+                      ? 'text-blue-700'
+                      : status === 'connecting'
+                        ? 'text-amber-700'
+                        : 'text-slate-500'
               }`}
             >
-              {status === 'connected'
-                ? 'Connected'
-                : status === 'qr'
-                  ? 'Scan QR Now'
-                  : status === 'connecting'
-                    ? 'Connecting...'
-                    : 'Not Linked'}
+              {isCheckingSession
+                ? 'Restoring...'
+                : status === 'connected'
+                  ? 'Connected'
+                  : status === 'qr'
+                    ? 'Scan QR Now'
+                    : status === 'connecting'
+                      ? 'Connecting...'
+                      : 'Not Linked'}
             </span>
           </div>
 
@@ -255,7 +260,14 @@ export function WhatsAppQrView({
           )}
 
           {/* QR / Connected Stage */}
-          {status === 'connected' ? (
+          {isCheckingSession ? (
+            <div className="border border-slate-200 rounded-xl p-6 bg-slate-50/70 flex flex-col items-center text-center py-12 space-y-3">
+              <Loader2 className="w-8 h-8 text-emerald-700 animate-spin" />
+              <p className="text-xs font-medium text-slate-700 max-w-xs">
+                Checking &amp; restoring your saved WhatsApp session...
+              </p>
+            </div>
+          ) : status === 'connected' ? (
             <div className="border border-emerald-200 bg-emerald-50/50 rounded-xl p-5 space-y-4">
               <div className="flex items-start gap-3">
                 <CheckCircle2 className="w-6 h-6 text-emerald-700 shrink-0 mt-0.5" />

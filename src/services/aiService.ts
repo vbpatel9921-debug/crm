@@ -1,5 +1,22 @@
 import { auth } from '../firebase';
-import type { Campaign, Invoice, Lead } from '../types/crm';
+import type { AiProviderMode, Campaign, Invoice, Lead } from '../types/crm';
+
+export interface IntegrationStatus {
+  geminiConfigured: boolean;
+  openaiConfigured: boolean;
+  openaiModel: string;
+  metaCloudConfigured: boolean;
+  metaWebhookVerifyConfigured: boolean;
+  preferredProvider: AiProviderMode;
+}
+
+export interface IntegrationTestResult {
+  ok: boolean;
+  provider: 'gemini' | 'openai';
+  model?: string;
+  reply?: string;
+  error?: string;
+}
 
 export interface ExtractedWhatsAppLead {
   name: string;
@@ -133,4 +150,45 @@ export async function generateAiWhatsAppDraft(params: {
   language: 'hinglish' | 'hindi' | 'english';
 }): Promise<{ draft: string }> {
   return postJson<{ draft: string }>('/api/ai/draft-reply', params);
+}
+
+export async function fetchIntegrationStatus(): Promise<IntegrationStatus> {
+  const headers = await getAuthHeaders();
+  const res = await fetch('/api/integrations/status', {
+    method: 'GET',
+    headers,
+  });
+  const data = (await res.json().catch(() => ({}))) as IntegrationStatus & { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || `Unable to check API status (${res.status})`);
+  }
+  return data;
+}
+
+export async function syncAiProviderPreference(
+  aiProvider: AiProviderMode,
+): Promise<{ ok: boolean; aiProvider: AiProviderMode }> {
+  return postJson<{ ok: boolean; aiProvider: AiProviderMode }>('/api/integrations/provider', {
+    aiProvider,
+  });
+}
+
+export async function testAiIntegration(
+  target: 'gemini' | 'openai',
+): Promise<IntegrationTestResult> {
+  const headers = await getAuthHeaders();
+  const res = await fetch('/api/integrations/test', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ target }),
+  });
+  const data = (await res.json().catch(() => ({}))) as IntegrationTestResult;
+  if (!res.ok && !data.error) {
+    return {
+      ok: false,
+      provider: target,
+      error: `Connection test failed (${res.status})`,
+    };
+  }
+  return data;
 }

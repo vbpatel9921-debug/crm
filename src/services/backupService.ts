@@ -16,6 +16,7 @@ import {
   sanitizeDate,
   sanitizePhone,
   sanitizeString,
+  type AiProviderMode,
   type Campaign,
   type CampaignPlatform,
   type CampaignStatus,
@@ -273,6 +274,11 @@ export async function exportFullCrmBackup(
     defaultGreetingMsg: rawSettings.defaultGreetingMsg || '',
     defaultAdFormThankYou: rawSettings.defaultAdFormThankYou || '',
     defaultFollowUpDays: Number(rawSettings.defaultFollowUpDays ?? 0),
+    aiProvider: rawSettings.aiProvider || 'auto',
+    metaPixelId: rawSettings.metaPixelId || '',
+    metaPageUrl: rawSettings.metaPageUrl || '',
+    metaAdAccountId: rawSettings.metaAdAccountId || '',
+    metaBusinessId: rawSettings.metaBusinessId || '',
   };
 
   const campaigns: ExportedCampaign[] = campaignsSnap.docs.map((d) => {
@@ -690,6 +696,13 @@ export async function importCrmBackup(
         300,
       ),
       defaultFollowUpDays: Math.max(0, Math.min(30, Math.round(Number(s.defaultFollowUpDays ?? 0) || 0))),
+      aiProvider: (['auto', 'gemini', 'openai'].includes(String(s.aiProvider ?? ''))
+        ? s.aiProvider
+        : 'auto') as AiProviderMode,
+      metaPixelId: String(s.metaPixelId ?? ''),
+      metaPageUrl: String(s.metaPageUrl ?? ''),
+      metaAdAccountId: String(s.metaAdAccountId ?? ''),
+      metaBusinessId: String(s.metaBusinessId ?? ''),
     });
     summary.settingsRestored = true;
     completedUnits += 1;

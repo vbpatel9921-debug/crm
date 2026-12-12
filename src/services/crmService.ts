@@ -23,6 +23,7 @@ import {
   sanitizePhone,
   sanitizeString,
   type ActivityType,
+  type AiProviderMode,
   type Campaign,
   type CampaignPlatform,
   type CampaignStatus,
@@ -899,6 +900,21 @@ function sanitizeDataUrl(raw: string): string {
   return trimmed.length <= 350000 ? trimmed : '';
 }
 
+const VALID_AI_PROVIDERS: AiProviderMode[] = ['auto', 'gemini', 'openai'];
+
+function sanitizeMetaUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  let candidate = trimmed;
+  if (!/^https?:\/\//i.test(candidate)) {
+    candidate = `https://${candidate}`;
+  } else if (/^http:\/\//i.test(candidate)) {
+    candidate = candidate.replace(/^http:\/\//i, 'https://');
+  }
+  candidate = candidate.slice(0, 200);
+  return /^https:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+$/.test(candidate) ? candidate : '';
+}
+
 export async function saveWorkspaceSettings(
   uid: string,
   input: SaveWorkspaceSettingsInput,
@@ -917,6 +933,22 @@ export async function saveWorkspaceSettings(
   const invoiceAccentColor: InvoiceAccentColor = VALID_ACCENTS.includes(input.invoiceAccentColor)
     ? input.invoiceAccentColor
     : '#047857';
+  const aiProvider: AiProviderMode = VALID_AI_PROVIDERS.includes(
+    input.aiProvider as AiProviderMode,
+  )
+    ? (input.aiProvider as AiProviderMode)
+    : 'auto';
+  const metaPixelId = String(input.metaPixelId ?? '')
+    .replace(/[^0-9]/g, '')
+    .slice(0, 24);
+  const metaPageUrl = sanitizeMetaUrl(String(input.metaPageUrl ?? ''));
+  const metaAdAccountId = String(input.metaAdAccountId ?? '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 40);
+  const metaBusinessId = String(input.metaBusinessId ?? '')
+    .replace(/[^0-9]/g, '')
+    .slice(0, 40);
 
   const basePayload = {
     ownerId: uid,
@@ -942,6 +974,11 @@ export async function saveWorkspaceSettings(
     defaultGreetingMsg: sanitizeString(input.defaultGreetingMsg ?? '', 800),
     defaultAdFormThankYou: sanitizeString(input.defaultAdFormThankYou ?? '', 300),
     defaultFollowUpDays: Math.max(0, Math.min(30, Math.round(Number(input.defaultFollowUpDays) || 0))),
+    aiProvider,
+    metaPixelId,
+    metaPageUrl,
+    metaAdAccountId,
+    metaBusinessId,
   };
 
   try {

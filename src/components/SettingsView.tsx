@@ -1,28 +1,44 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Building2,
   Check,
   CheckCircle2,
+  Copy,
+  Cpu,
   Database,
   Download,
+  ExternalLink,
   FileJson,
   FileSpreadsheet,
+  Globe,
   Image as ImageIcon,
   Loader2,
   MessageCircle,
   Palette,
   Receipt,
+  RefreshCw,
   Save,
+  ShieldCheck,
+  Sparkles,
   Trash2,
   Upload,
 } from 'lucide-react';
 import {
   INVOICE_ACCENT_COLORS,
+  type AiProviderMode,
   type InvoiceAccentColor,
   type InvoiceTemplateId,
   type WorkspaceSettings,
 } from '../types/crm';
 import { saveWorkspaceSettings } from '../services/crmService';
+import {
+  fetchIntegrationStatus,
+  syncAiProviderPreference,
+  testAiIntegration,
+  type IntegrationStatus,
+  type IntegrationTestResult,
+} from '../services/aiService';
 import { saveWhatsAppAutomationSettings } from '../services/whatsappBridgeService';
 import {
   exportFullCrmBackup,
@@ -33,7 +49,7 @@ import {
   type ImportProgress,
   type ImportSummary,
 } from '../services/backupService';
-import { getTodayISO, addDaysISO } from '../utils/whatsapp';
+import { getTodayISO, addDaysISO, cleanPhoneForWhatsApp } from '../utils/whatsapp';
 import { InvoiceDocument } from './InvoiceDocument';
 
 interface Props {
@@ -49,7 +65,7 @@ interface Props {
   onNotify: (msg: string) => void;
 }
 
-type SettingsSection = 'branding' | 'invoice' | 'whatsapp' | 'forms_leads' | 'backup';
+type SettingsSection = 'branding' | 'invoice' | 'whatsapp' | 'forms_leads' | 'api_meta' | 'backup';
 
 const TEMPLATE_OPTIONS: {
   id: InvoiceTemplateId;
@@ -165,6 +181,21 @@ export function SettingsView({ uid, settings, dataCounts, onNotify }: Props) {
   );
   const [defaultFollowUpDays, setDefaultFollowUpDays] = useState(settings.defaultFollowUpDays);
 
+  // AI Engine & Meta/Facebook non-secret settings
+  const [aiProvider, setAiProvider] = useState<AiProviderMode>(settings.aiProvider || 'auto');
+  const [metaPixelId, setMetaPixelId] = useState(settings.metaPixelId || '');
+  const [metaPageUrl, setMetaPageUrl] = useState(settings.metaPageUrl || '');
+  const [metaAdAccountId, setMetaAdAccountId] = useState(settings.metaAdAccountId || '');
+  const [metaBusinessId, setMetaBusinessId] = useState(settings.metaBusinessId || '');
+
+  const [integrationStatus, setIntegrationStatus] = useState<IntegrationStatus | null>(null);
+  const [loadingIntegrationStatus, setLoadingIntegrationStatus] = useState(false);
+  const [testingProvider, setTestingProvider] = useState<'gemini' | 'openai' | null>(null);
+  const [testResults, setTestResults] = useState<
+    Partial<Record<'gemini' | 'openai', IntegrationTestResult>>
+  >({});
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -207,7 +238,62 @@ export function SettingsView({ uid, settings, dataCounts, onNotify }: Props) {
     setDefaultGreetingMsg(settings.defaultGreetingMsg);
     setDefaultAdFormThankYou(settings.defaultAdFormThankYou);
     setDefaultFollowUpDays(settings.defaultFollowUpDays);
+    setAiProvider(settings.aiProvider || 'auto');
+    setMetaPixelId(settings.metaPixelId || '');
+    setMetaPageUrl(settings.metaPageUrl || '');
+    setMetaAdAccountId(settings.metaAdAccountId || '');
+    setMetaBusinessId(settings.metaBusinessId || '');
   }, [settings]);
+
+  const loadIntegrationStatus = async () => {
+    setLoadingIntegrationStatus(true);
+    try {
+      const status = await fetchIntegrationStatus();
+      setIntegrationStatus(status);
+    } catch {
+      // ignore transient error
+    } finally {
+      setLoadingIntegrationStatus(false);
+    }
+  };
+
+  useEffect(() => {
+    if (section === 'api_meta') {
+      void loadIntegrationStatus();
+    }
+  }, [section]);
+
+  const handleTestProvider = async (target: 'gemini' | 'openai') => {
+    setTestingProvider(target);
+    try {
+      const result = await testAiIntegration(target);
+      setTestResults((prev) => ({ ...prev, [target]: result }));
+      if (result.ok) {
+        onNotify(
+          `${target === 'gemini' ? 'Google Gemini' : 'OpenAI'} connected & working (${result.model || 'ready'})!`,
+        );
+      } else {
+        onNotify(result.error || `${target === 'gemini' ? 'Gemini' : 'OpenAI'} test failed.`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to test AI connection.';
+      setTestResults((prev) => ({ ...prev, [target]: { ok: false, provider: target, error: msg } }));
+      onNotify(msg);
+    } finally {
+      setTestingProvider(null);
+    }
+  };
+
+  const handleCopyText = async (key: string, text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      onNotify(`${label} copied!`);
+      setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 2200);
+    } catch {
+      onNotify('Unable to copy automatically — please select and copy manually.');
+    }
+  };
 
   const handleUploadCrmLogo = async (file: File) => {
     setError(null);
@@ -259,6 +345,16 @@ export function SettingsView({ uid, settings, dataCounts, onNotify }: Props) {
         defaultGreetingMsg,
         defaultAdFormThankYou,
         defaultFollowUpDays,
+        aiProvider,
+        metaPixelId,
+        metaPageUrl,
+        metaAdAccountId,
+        metaBusinessId,
+      });
+
+      // Sync chosen AI engine (Auto / Gemini / OpenAI) immediately to server & WhatsApp bridge
+      void syncAiProviderPreference(aiProvider).catch(() => {
+        // ignore if server is restarting
       });
 
       // Also sync the updated Visiting Card request message to the live WhatsApp QR bridge
@@ -273,7 +369,7 @@ export function SettingsView({ uid, settings, dataCounts, onNotify }: Props) {
         });
       }
 
-      onNotify('All CRM branding, invoice design, and workflow settings saved!');
+      onNotify('All CRM branding, API/Meta setup, invoice design, and workflow settings saved!');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save settings.');
     } finally {
@@ -374,6 +470,11 @@ export function SettingsView({ uid, settings, dataCounts, onNotify }: Props) {
     defaultGreetingMsg,
     defaultAdFormThankYou,
     defaultFollowUpDays,
+    aiProvider,
+    metaPixelId,
+    metaPageUrl,
+    metaAdAccountId,
+    metaBusinessId,
   };
 
   const previewSubtotal = 25000;
@@ -409,6 +510,7 @@ export function SettingsView({ uid, settings, dataCounts, onNotify }: Props) {
             { id: 'invoice' as const, label: 'Invoice Template & Company Logo', icon: Receipt },
             { id: 'whatsapp' as const, label: 'WhatsApp & Visiting Card', icon: MessageCircle },
             { id: 'forms_leads' as const, label: 'FB Ad Forms & Leads', icon: FileSpreadsheet },
+            { id: 'api_meta' as const, label: 'API & Meta Setup', icon: Cpu },
             { id: 'backup' as const, label: 'Export & Import Data', icon: Database },
           ].map((tab) => {
             const Icon = tab.icon;
@@ -553,35 +655,71 @@ export function SettingsView({ uid, settings, dataCounts, onNotify }: Props) {
             </div>
           </div>
 
-          {/* Live Sidebar Header Preview */}
-          <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-            <h3 className="font-display text-sm font-semibold text-slate-900">
-              Live Sidebar Brand Preview
-            </h3>
-            <div className="border border-slate-200 rounded-xl overflow-hidden bg-slate-50">
-              <div className="bg-white px-5 h-16 border-b border-slate-200 flex items-center gap-3">
-                {crmLogoDataUrl && (
-                  <img
-                    src={crmLogoDataUrl}
-                    alt="Preview"
-                    className="h-8 w-8 rounded-md object-contain shrink-0"
-                  />
-                )}
-                <div className="min-w-0">
-                  <p className="font-display text-base font-bold text-slate-900 truncate">
-                    {crmName || 'AdFlow WA CRM'}
-                  </p>
-                  {crmTagline && (
-                    <p className="text-[11px] text-slate-500 truncate">{crmTagline}</p>
+          {/* Live Sidebar & Chrome Browser Tab Preview */}
+          <div className="lg:col-span-5 space-y-4">
+            {/* Chrome Browser Tab Preview */}
+            <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-display text-sm font-semibold text-slate-900">
+                  Chrome Browser Tab Preview
+                </h3>
+                <span className="text-[11px] font-medium text-emerald-700">Auto-synced</span>
+              </div>
+              <div className="rounded-lg border border-slate-200 overflow-hidden bg-slate-200/80 pt-2 px-2">
+                <div className="inline-flex items-center gap-2 bg-white rounded-t-lg px-3 py-1.5 border border-b-0 border-slate-200 max-w-[240px] shadow-xs">
+                  {crmLogoDataUrl ? (
+                    <img
+                      src={crmLogoDataUrl}
+                      alt="Browser tab icon preview"
+                      className="w-4 h-4 rounded-xs object-contain shrink-0"
+                    />
+                  ) : (
+                    <span className="w-4 h-4 rounded-xs bg-emerald-700 text-white text-[9px] font-bold flex items-center justify-center shrink-0">
+                      C
+                    </span>
                   )}
+                  <span className="text-xs font-medium text-slate-800 truncate">
+                    {crmName || 'AdFlow WA CRM'}
+                  </span>
+                </div>
+                <div className="bg-white border-t border-slate-200 px-3 py-1.5 text-[11px] font-mono-tabular text-slate-400 truncate">
+                  {typeof window !== 'undefined' ? window.location.origin : 'https://crm.somyatouchlaminate.com'}
                 </div>
               </div>
-              <div className="p-4 space-y-2 text-xs text-slate-500">
-                <div className="px-3 py-2 rounded-lg bg-emerald-50 text-emerald-900 font-medium">
-                  Leads Inbox
+              <p className="text-[11px] text-slate-500">
+                Save karte hi yehi logo aur CRM naam Chrome ke upar browser tab mein live dikhega.
+              </p>
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+              <h3 className="font-display text-sm font-semibold text-slate-900">
+                Live Sidebar Brand Preview
+              </h3>
+              <div className="border border-slate-200 rounded-xl overflow-hidden bg-slate-50">
+                <div className="bg-white px-5 h-16 border-b border-slate-200 flex items-center gap-3">
+                  {crmLogoDataUrl && (
+                    <img
+                      src={crmLogoDataUrl}
+                      alt="Preview"
+                      className="h-8 w-8 rounded-md object-contain shrink-0"
+                    />
+                  )}
+                  <div className="min-w-0">
+                    <p className="font-display text-base font-bold text-slate-900 truncate">
+                      {crmName || 'AdFlow WA CRM'}
+                    </p>
+                    {crmTagline && (
+                      <p className="text-[11px] text-slate-500 truncate">{crmTagline}</p>
+                    )}
+                  </div>
                 </div>
-                <div className="px-3 py-2 rounded-lg">Pipeline</div>
-                <div className="px-3 py-2 rounded-lg">WhatsApp Web QR</div>
+                <div className="p-4 space-y-2 text-xs text-slate-500">
+                  <div className="px-3 py-2 rounded-lg bg-emerald-50 text-emerald-900 font-medium">
+                    Leads Inbox
+                  </div>
+                  <div className="px-3 py-2 rounded-lg">Pipeline</div>
+                  <div className="px-3 py-2 rounded-lg">WhatsApp Web QR</div>
+                </div>
               </div>
             </div>
           </div>
@@ -1011,7 +1149,397 @@ export function SettingsView({ uid, settings, dataCounts, onNotify }: Props) {
       )}
 
       {/* ================================================================= */}
-      {/* SECTION 5: FULL DATA EXPORT (DOWNLOAD) & IMPORT (CROSS-PC)        */}
+      {/* SECTION 5: API SETUP (GEMINI + OPENAI) & META / FACEBOOK SETUP    */}
+      {/* ================================================================= */}
+      {section === 'api_meta' && (
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+          {/* LEFT: AI ENGINE SETUP (GOOGLE GEMINI + OPENAI) */}
+          <section className="xl:col-span-6 bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="font-display text-base font-semibold text-slate-900 flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-emerald-700" />
+                  AI Engine Setup (Google Gemini + OpenAI)
+                </h2>
+                <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                  Visiting Card OCR scan, WhatsApp chat extraction aur AI reply drafts ke liye apna preferred AI engine chunein aur live connection test karein.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={loadingIntegrationStatus}
+                onClick={() => void loadIntegrationStatus()}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 shrink-0 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingIntegrationStatus ? 'animate-spin' : ''}`} />
+                Refresh
+              </button>
+            </div>
+
+            {/* AI Provider Mode Cards */}
+            <div className="space-y-2.5">
+              <label className="block text-xs font-medium text-slate-700">
+                Active AI Engine Mode
+              </label>
+              <div className="grid grid-cols-1 gap-2.5">
+                {[
+                  {
+                    id: 'auto' as const,
+                    title: 'Auto Smart Mode (Gemini Primary + OpenAI Backup)',
+                    desc: 'Gemini pehle chalega; agar Gemini quota limit (429) aaye ya key na ho toh automatically OpenAI par switch ho jayega.',
+                  },
+                  {
+                    id: 'gemini' as const,
+                    title: 'Google Gemini Only',
+                    desc: 'Fast Gemini vision model — Visiting Card photos, bulk WhatsApp scans aur Hinglish replies ke liye.',
+                  },
+                  {
+                    id: 'openai' as const,
+                    title: `OpenAI Only (${integrationStatus?.openaiModel || 'gpt-4o-mini'})`,
+                    desc: 'Saare Visiting Card scans, WhatsApp lead extraction aur AI Agent replies OpenAI se chalenge.',
+                  },
+                ].map((opt) => {
+                  const selected = aiProvider === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setAiProvider(opt.id)}
+                      className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer ${
+                        selected
+                          ? 'border-emerald-700 bg-emerald-50/50'
+                          : 'border-slate-200 bg-white hover:bg-slate-50'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-slate-900">{opt.title}</span>
+                        {selected && <Check className="w-4 h-4 text-emerald-700 shrink-0" />}
+                      </div>
+                      <p className="text-[11px] text-slate-500 mt-1 leading-relaxed">{opt.desc}</p>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Live Connection Status & Test Buttons */}
+            <div className="border border-slate-200 rounded-xl divide-y divide-slate-200 bg-slate-50/50">
+              {/* Google Gemini Row */}
+              <div className="p-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-semibold text-slate-900">Google Gemini API</span>
+                    <span
+                      className={`text-[11px] font-medium ${
+                        integrationStatus?.geminiConfigured ? 'text-emerald-700' : 'text-amber-700'
+                      }`}
+                    >
+                      {loadingIntegrationStatus && !integrationStatus
+                        ? 'Checking...'
+                        : integrationStatus?.geminiConfigured
+                          ? 'Configured on server'
+                          : 'Not configured on server'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Server secret: <code className="font-mono-tabular text-slate-700">GEMINI_API_KEY</code>
+                  </p>
+                  {testResults.gemini && (
+                    <p
+                      className={`text-[11px] mt-1.5 flex items-center gap-1 ${
+                        testResults.gemini.ok ? 'text-emerald-700' : 'text-rose-700'
+                      }`}
+                    >
+                      {testResults.gemini.ok ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                      ) : (
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      )}
+                      <span>
+                        {testResults.gemini.ok
+                          ? `Verified (${testResults.gemini.model || 'gemini-2.5-flash'})`
+                          : testResults.gemini.error}
+                      </span>
+                    </p>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  disabled={testingProvider !== null}
+                  onClick={() => void handleTestProvider('gemini')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 disabled:opacity-60 cursor-pointer"
+                >
+                  {testingProvider === 'gemini' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5 text-emerald-700" />
+                  )}
+                  Test Gemini
+                </button>
+              </div>
+
+              {/* OpenAI Row */}
+              <div className="p-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-semibold text-slate-900">OpenAI API</span>
+                    <span
+                      className={`text-[11px] font-medium ${
+                        integrationStatus?.openaiConfigured ? 'text-emerald-700' : 'text-amber-700'
+                      }`}
+                    >
+                      {loadingIntegrationStatus && !integrationStatus
+                        ? 'Checking...'
+                        : integrationStatus?.openaiConfigured
+                          ? `Configured (${integrationStatus.openaiModel})`
+                          : 'Not configured on server'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Server secrets: <code className="font-mono-tabular text-slate-700">OPENAI_API_KEY</code> &amp;{' '}
+                    <code className="font-mono-tabular text-slate-700">OPENAI_MODEL</code>
+                  </p>
+                  {testResults.openai && (
+                    <p
+                      className={`text-[11px] mt-1.5 flex items-center gap-1 ${
+                        testResults.openai.ok ? 'text-emerald-700' : 'text-rose-700'
+                      }`}
+                    >
+                      {testResults.openai.ok ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                      ) : (
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      )}
+                      <span>
+                        {testResults.openai.ok
+                          ? `Verified (${testResults.openai.model || 'gpt-4o-mini'})`
+                          : testResults.openai.error}
+                      </span>
+                    </p>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  disabled={testingProvider !== null}
+                  onClick={() => void handleTestProvider('openai')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 disabled:opacity-60 cursor-pointer"
+                >
+                  {testingProvider === 'openai' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Cpu className="w-3.5 h-3.5 text-blue-700" />
+                  )}
+                  Test OpenAI
+                </button>
+              </div>
+            </div>
+
+            {/* Security Guidance Note */}
+            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex items-start gap-2.5 text-xs text-slate-600">
+              <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+              <p className="leading-relaxed">
+                Security ke liye private API keys (<code className="font-mono-tabular text-slate-800">GEMINI_API_KEY</code>,{' '}
+                <code className="font-mono-tabular text-slate-800">OPENAI_API_KEY</code>, aur{' '}
+                <code className="font-mono-tabular text-slate-800">WHATSAPP_ACCESS_TOKEN</code>) browser mein nahi balki hosting server ke{' '}
+                <strong>Environment / Secrets</strong> (ya <code className="font-mono-tabular text-slate-800">.env</code> file) mein safe rakhi jaati hain. Yahan se aap engine switch aur live test kar sakte hain.
+              </p>
+            </div>
+          </section>
+
+          {/* RIGHT: META / FACEBOOK ADS & WHATSAPP CLOUD SETUP */}
+          <section className="xl:col-span-6 bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+            <div>
+              <h2 className="font-display text-base font-semibold text-slate-900 flex items-center gap-2">
+                <Globe className="w-4 h-4 text-blue-700" />
+                Meta / Facebook Ads &amp; WhatsApp Setup
+              </h2>
+              <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                Apne Facebook Page, Meta Pixel aur Ad Account IDs yahan save karein, aur Meta Ads Manager / WhatsApp Cloud webhook ke ready links ek click mein copy karein.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Meta Pixel ID (optional)
+                </label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={24}
+                  value={metaPixelId}
+                  onChange={(e) => setMetaPixelId(e.target.value.replace(/[^0-9]/g, ''))}
+                  placeholder="e.g. 123456789012345"
+                  className="w-full px-3 py-2 text-sm font-mono-tabular border border-slate-300 rounded-lg focus:outline-none focus:border-emerald-700"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Meta Ad Account ID
+                </label>
+                <input
+                  type="text"
+                  maxLength={40}
+                  value={metaAdAccountId}
+                  onChange={(e) =>
+                    setMetaAdAccountId(e.target.value.replace(/[^a-zA-Z0-9_-]/g, ''))
+                  }
+                  placeholder="e.g. act_1234567890"
+                  className="w-full px-3 py-2 text-sm font-mono-tabular border border-slate-300 rounded-lg focus:outline-none focus:border-emerald-700"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Meta Business Manager ID
+                </label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={40}
+                  value={metaBusinessId}
+                  onChange={(e) => setMetaBusinessId(e.target.value.replace(/[^0-9]/g, ''))}
+                  placeholder="e.g. 987654321098765"
+                  className="w-full px-3 py-2 text-sm font-mono-tabular border border-slate-300 rounded-lg focus:outline-none focus:border-emerald-700"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Facebook / Instagram Page URL
+                </label>
+                <input
+                  type="url"
+                  maxLength={200}
+                  value={metaPageUrl}
+                  onChange={(e) => setMetaPageUrl(e.target.value)}
+                  placeholder="https://www.facebook.com/yourpage"
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:border-emerald-700"
+                />
+              </div>
+            </div>
+
+            {/* Ready-to-Copy Meta Links */}
+            <div className="space-y-3 pt-3 border-t border-slate-100">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-800">
+                  Ready Meta Webhook &amp; Ad Links
+                </span>
+                <span
+                  className={`text-[11px] font-medium ${
+                    integrationStatus?.metaCloudConfigured ? 'text-emerald-700' : 'text-slate-500'
+                  }`}
+                >
+                  {integrationStatus?.metaCloudConfigured
+                    ? 'Meta Cloud API Active'
+                    : 'WhatsApp Web QR Active'}
+                </span>
+              </div>
+
+              {(() => {
+                const origin =
+                  typeof window !== 'undefined'
+                    ? window.location.origin
+                    : 'https://crm.somyatouchlaminate.com';
+                const webhookUrl = `${origin}/api/webhooks/whatsapp`;
+                const waDigits = cleanPhoneForWhatsApp(businessWhatsapp || companyPhone);
+                const ctwaLink = waDigits
+                  ? `https://wa.me/${waDigits}?text=${encodeURIComponent(
+                      'Hello, I saw your Facebook ad and would like details.',
+                    )}`
+                  : '';
+
+                return (
+                  <div className="space-y-2.5">
+                    <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-medium text-slate-500">
+                          Meta WhatsApp Cloud Callback Webhook URL
+                        </p>
+                        <p className="text-xs font-mono-tabular text-slate-800 truncate mt-0.5">
+                          {webhookUrl}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyText('webhook', webhookUrl, 'Webhook URL')}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-100 shrink-0 cursor-pointer"
+                      >
+                        {copiedKey === 'webhook' ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-700" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        {copiedKey === 'webhook' ? 'Copied' : 'Copy'}
+                      </button>
+                    </div>
+
+                    <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-medium text-slate-500">
+                          Click-to-WhatsApp Ad Destination Link
+                        </p>
+                        <p className="text-xs font-mono-tabular text-slate-800 truncate mt-0.5">
+                          {ctwaLink || 'Set Default Business WhatsApp Number in WhatsApp tab first'}
+                        </p>
+                      </div>
+                      {ctwaLink && (
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyText('ctwa', ctwaLink, 'WhatsApp Ad Link')}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-100 shrink-0 cursor-pointer"
+                        >
+                          {copiedKey === 'ctwa' ? (
+                            <Check className="w-3.5 h-3.5 text-emerald-700" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
+                          {copiedKey === 'ctwa' ? 'Copied' : 'Copy'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+
+            {/* Direct Meta Console Shortcuts */}
+            <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center gap-2">
+              <a
+                href="https://business.facebook.com/adsmanager"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50"
+              >
+                <ExternalLink className="w-3.5 h-3.5 text-blue-700" />
+                Meta Ads Manager
+              </a>
+              <a
+                href="https://business.facebook.com/events_manager2"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50"
+              >
+                <ExternalLink className="w-3.5 h-3.5 text-blue-700" />
+                Meta Events Manager
+              </a>
+              <a
+                href="https://developers.facebook.com/apps/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50"
+              >
+                <ExternalLink className="w-3.5 h-3.5 text-blue-700" />
+                Meta Developers Console
+              </a>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* SECTION 6: FULL DATA EXPORT (DOWNLOAD) & IMPORT (CROSS-PC)        */}
       {/* ================================================================= */}
       {section === 'backup' && (
         <div className="space-y-5">

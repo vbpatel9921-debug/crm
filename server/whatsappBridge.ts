@@ -183,11 +183,13 @@ interface InternalSession {
   hasSavedSession: boolean;
   sessionSavedInCloud: boolean;
   cloudDocExists: boolean;
-  autoRestoreAttempted: boolean;
+  lastAutoRestoreAt: number;
   autoRestorePromise: Promise<boolean> | null;
   cloudSaveTimer: ReturnType<typeof setTimeout> | null;
+  cloudSaveFirstDirtyAt: number;
   cloudSaveInFlight: boolean;
   cloudSaveDirty: boolean;
+  cloudSaveRetryCount: number;
   lastSyncedFingerprint: string;
   // Duplicate visiting card prevention state
   knownCrmCards: NormalizedCardSignature[];
@@ -411,20 +413,41 @@ function createEmptyBulkScanState(): BulkCardScanState {
   };
 }
 
+function getAuthRootDir(): string {
+  const workspaceDir = path.resolve(process.cwd(), '.wa-auth');
+  try {
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    return workspaceDir;
+  } catch {
+    const tmpDir = path.join(os.tmpdir(), 'adflow-wa-auth');
+    fs.mkdirSync(tmpDir, { recursive: true });
+    return tmpDir;
+  }
+}
+
 function getSafeAuthDir(userId: string): string {
   const safeUid = userId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80) || 'default';
-  const dir = path.join(os.tmpdir(), 'adflow-wa-auth', safeUid);
+  const rootDir = getAuthRootDir();
+  const dir = path.resolve(rootDir, safeUid);
+  if (!dir.startsWith(rootDir + path.sep)) {
+    throw new Error('Invalid WhatsApp auth path.');
+  }
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
 
 function clearAuthDir(userId: string): void {
   const safeUid = userId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80) || 'default';
-  const dir = path.join(os.tmpdir(), 'adflow-wa-auth', safeUid);
-  try {
-    fs.rmSync(dir, { recursive: true, force: true });
-  } catch {
-    // ignore cleanup error
+  const dirs = [
+    path.resolve(process.cwd(), '.wa-auth', safeUid),
+    path.join(os.tmpdir(), 'adflow-wa-auth', safeUid),
+  ];
+  for (const dir of dirs) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup error
+    }
   }
 }
 
@@ -735,11 +758,13 @@ function getOrCreateSession(userId: string): InternalSession {
     hasSavedSession: localHasCreds,
     sessionSavedInCloud: false,
     cloudDocExists: false,
-    autoRestoreAttempted: false,
+    lastAutoRestoreAt: 0,
     autoRestorePromise: null,
     cloudSaveTimer: null,
+    cloudSaveFirstDirtyAt: 0,
     cloudSaveInFlight: false,
     cloudSaveDirty: false,
+    cloudSaveRetryCount: 0,
     lastSyncedFingerprint: '',
     knownCrmCards: [],
     capturedCardSignatures: [],
@@ -759,13 +784,33 @@ function getOrCreateSession(userId: string): InternalSession {
   return created;
 }
 
-function scheduleCloudSessionSync(s: InternalSession, delayMs = 2500): void {
+const CLOUD_SYNC_MAX_WAIT_MS = 4500;
+
+function scheduleCloudSessionSync(s: InternalSession, delayMs = 2000): void {
   if (s.manualDisconnect) return;
+  const now = Date.now();
+  if (s.cloudSaveFirstDirtyAt === 0) {
+    s.cloudSaveFirstDirtyAt = now;
+  }
+
+  // Never let continuous key writes during history sync starve the Firestore backup!
+  const elapsedSinceFirstDirty = now - s.cloudSaveFirstDirtyAt;
+  if (elapsedSinceFirstDirty >= CLOUD_SYNC_MAX_WAIT_MS) {
+    if (s.cloudSaveTimer) {
+      clearTimeout(s.cloudSaveTimer);
+      s.cloudSaveTimer = null;
+    }
+    void flushCloudSessionSync(s);
+    return;
+  }
+
+  const remainingCap = Math.max(150, CLOUD_SYNC_MAX_WAIT_MS - elapsedSinceFirstDirty);
+  const effectiveDelay = Math.min(delayMs, remainingCap);
   if (s.cloudSaveTimer) clearTimeout(s.cloudSaveTimer);
   s.cloudSaveTimer = setTimeout(() => {
     s.cloudSaveTimer = null;
     void flushCloudSessionSync(s);
-  }, delayMs);
+  }, effectiveDelay);
 }
 
 async function flushCloudSessionSync(s: InternalSession): Promise<void> {
@@ -783,6 +828,7 @@ async function flushCloudSessionSync(s: InternalSession): Promise<void> {
   if (!archive) return;
 
   s.hasSavedSession = true;
+  s.cloudSaveFirstDirtyAt = 0;
 
   const fingerprint = crypto
     .createHash('sha256')
@@ -816,12 +862,17 @@ async function flushCloudSessionSync(s: InternalSession): Promise<void> {
     if (result.ok) {
       s.sessionSavedInCloud = true;
       s.lastSyncedFingerprint = fingerprint;
+      s.cloudSaveRetryCount = 0;
+    } else if (s.cloudSaveRetryCount < 4) {
+      s.cloudSaveRetryCount += 1;
+      s.cloudSaveDirty = true;
     }
   } finally {
     s.cloudSaveInFlight = false;
     if (s.cloudSaveDirty && !s.manualDisconnect) {
       s.cloudSaveDirty = false;
-      scheduleCloudSessionSync(s, 1500);
+      const retryDelay = s.cloudSaveRetryCount > 0 ? 2500 * s.cloudSaveRetryCount : 1500;
+      scheduleCloudSessionSync(s, retryDelay);
     }
   }
 }
@@ -899,24 +950,29 @@ export async function getWhatsAppStatusWithAutoRestore(
   if (idToken) s.latestIdToken = idToken;
   s.extractorFn = extractVisitingCard;
 
-  if (
-    s.status === 'connected' ||
-    s.status === 'connecting' ||
-    s.status === 'qr' ||
-    s.manualDisconnect
-  ) {
+  if (s.status === 'connected') {
+    // If connected and local session hasn't synced to cloud yet (e.g., fresh token arrived), sync now
+    if (!s.sessionSavedInCloud && s.hasSavedSession && s.latestIdToken && !s.cloudSaveInFlight) {
+      void flushCloudSessionSync(s);
+    }
     return getWhatsAppStatus(userId);
   }
 
-  if (s.autoRestoreAttempted) {
+  if (s.status === 'connecting' || s.status === 'qr' || s.manualDisconnect) {
+    return getWhatsAppStatus(userId);
+  }
+
+  // Retry auto-restore cleanly if enough time has elapsed (never get permanently stuck disconnected)
+  const localReady = hasRegisteredLocalCreds(getSafeAuthDir(userId));
+  if (!localReady && s.lastAutoRestoreAt > 0 && Date.now() - s.lastAutoRestoreAt < 8000) {
     return getWhatsAppStatus(userId);
   }
 
   if (!s.autoRestorePromise) {
     s.autoRestorePromise = (async () => {
       try {
+        s.lastAutoRestoreAt = Date.now();
         const restored = await restoreSavedCredentialsIfNeeded(s);
-        s.autoRestoreAttempted = true;
         if (restored && !s.manualDisconnect && !s.connectingLock && s.status === 'disconnected') {
           s.connectingLock = true;
           s.status = 'connecting';
@@ -934,8 +990,8 @@ export async function getWhatsAppStatusWithAutoRestore(
 
   const startedReconnect = await s.autoRestorePromise;
   if (startedReconnect) {
-    // Wait briefly so fast auto-reconnects return 'connected' immediately
-    const deadline = Date.now() + 1800;
+    // Wait briefly so fast auto-reconnects return 'connected' immediately on page refresh
+    const deadline = Date.now() + 2600;
     while (Date.now() < deadline) {
       const currentStatus = getWhatsAppStatus(userId).status;
       if (currentStatus === 'connected' || currentStatus === 'qr' || currentStatus === 'disconnected') {
@@ -1040,7 +1096,7 @@ export async function sendDirectWhatsAppMessage(
 
   // If server just woke up and has a saved cloud session, auto-restore & wait briefly before sending
   if ((!s.socket || s.status !== 'connected') && !s.manualDisconnect && s.extractorFn) {
-    if (s.status === 'disconnected' && !s.autoRestoreAttempted) {
+    if (s.status === 'disconnected') {
       await getWhatsAppStatusWithAutoRestore(userId, s.latestIdToken ?? undefined, s.extractorFn);
     }
     if (getWhatsAppStatus(userId).status === 'connecting') {
@@ -1832,7 +1888,9 @@ export async function disconnectWhatsApp(
   s.sessionSavedInCloud = false;
   s.cloudDocExists = false;
   s.lastSyncedFingerprint = '';
-  s.autoRestoreAttempted = true;
+  s.cloudSaveFirstDirtyAt = 0;
+  s.cloudSaveRetryCount = 0;
+  s.lastAutoRestoreAt = Date.now();
   s.lastError = null;
   s.connectingLock = false;
   s.lidToPhoneJid.clear();
@@ -1861,7 +1919,7 @@ export async function connectWhatsApp(
   } else if (s.status === 'disconnected') {
     // Always try restoring saved Firestore credentials first before starting a new QR
     await restoreSavedCredentialsIfNeeded(s);
-    s.autoRestoreAttempted = true;
+    s.lastAutoRestoreAt = Date.now();
   }
 
   if (s.status === 'connected' && s.socket) {
@@ -1953,7 +2011,11 @@ async function startBaileysSocket(
       void Promise.resolve(saveCreds()).then(() => {
         if (state.creds.registered) {
           s.hasSavedSession = true;
-          scheduleCloudSessionSync(s, 1800);
+          if (!s.sessionSavedInCloud) {
+            void flushCloudSessionSync(s);
+          } else {
+            scheduleCloudSessionSync(s, 1800);
+          }
         }
       });
     });
@@ -2061,12 +2123,14 @@ async function startBaileysSocket(
         s.qrUpdatedAt = null;
         s.lastError = null;
         s.hasSavedSession = true;
-        s.autoRestoreAttempted = true;
+        s.lastAutoRestoreAt = Date.now();
         s.phoneNumber = sock.user?.id ? formatPhoneFromJid(sock.user.id) : s.phoneNumber;
         s.pushName = sock.user?.name || s.pushName || 'WhatsApp Device';
 
-        // Flush registered credentials + keys to Firestore immediately so 2nd QR scan is never needed
-        scheduleCloudSessionSync(s, 700);
+        // Flush registered credentials + keys to Firestore IMMEDIATELY (no debounce delay)
+        // AND schedule a follow-up sync once initial Signal keys finish writing
+        void flushCloudSessionSync(s);
+        scheduleCloudSessionSync(s, 3500);
 
         pushEvent(s, {
           type: 'connected',
@@ -2081,6 +2145,8 @@ async function startBaileysSocket(
         const statusCode = err?.output?.statusCode;
         const loggedOut =
           statusCode === DisconnectReason.loggedOut || statusCode === 401;
+        const connectionReplaced =
+          statusCode === DisconnectReason.connectionReplaced || statusCode === 440;
         const isRegistered = Boolean(state.creds.registered || s.hasSavedSession);
 
         if (s.manualDisconnect) {
@@ -2106,6 +2172,15 @@ async function startBaileysSocket(
           s.lastSyncedFingerprint = '';
           s.lastError =
             'WhatsApp session phone ke Linked Devices se logout ho gaya hai. Ek baar naya QR scan karke dobara link karein.';
+          return;
+        }
+
+        if (connectionReplaced && isRegistered) {
+          // Another active server instance took over the same session — keep credentials safe and avoid ping-pong disconnect
+          s.status = 'disconnected';
+          s.connectingLock = false;
+          s.qrDataUrl = null;
+          s.lastAutoRestoreAt = Date.now();
           return;
         }
 
